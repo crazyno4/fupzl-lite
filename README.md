@@ -25,8 +25,8 @@ write action is the bounded mutual-like pass described below.
 - Camoufox `0.5.5`, Playwright `1.60.0`, the Camoufox browser asset, its
   SHA-256 digest, and the scheduled Ubuntu 24.04 runner are pinned.
 - A Playwright browser-driver crash is classified separately from an invalid
-  cookie and retried once only before authenticated proof; post-login crashes
-  are not blindly retried.
+  cookie and retried once only before credential injection begins. Later crashes
+  stop the slot because the server may already have consumed or rotated `_t`.
 - Scheduled oneshot runs use an OS-process watchdog so a wedged Playwright RPC cannot hold the job for hours.
 - A rotated durable cookie is synchronized from the final live browser context immediately before teardown, never from an early post-login candidate.
 - GitHub Actions run cleanup with recent-run retention.
@@ -75,12 +75,14 @@ python apps/litefupzl/cf_probe.py
 Authenticated diagnostics are manual tools. They can create a real browser
 session but do not persist a rotated production `_t`; the scheduled oneshot
 therefore never launches them automatically after a failure. The main runner
-retries only a classified pre-auth browser-driver crash; it does not retry a
-confirmed invalid cookie or a crash after authenticated proof.
+retries only a classified browser-driver crash before credential injection.
+Once login injection may have started, it preserves the failure without starting
+another browser authentication attempt.
 
 GitHub Actions launches `apps/litefupzl/watchdog.py`, which supervises the
 credentialed runner as a separate process group. The default hard limits are
-five minutes for startup, ten minutes for pre-login/browser RPC work, the
+five minutes for startup, two minutes for anonymous prewarm and page replacement,
+ten minutes for subsequent pre-login/browser RPC work, the
 configured read duration plus ten minutes after authenticated login, two
 minutes for final Cookie synchronization after slot completion, and one minute
 for cleanup after a reported driver crash. A hard timeout exits nonzero and
@@ -348,6 +350,9 @@ Cookie/token values, usernames, full user agents, device names, IPs, locations,
 or topic identifiers. Existing detailed artifacts remain a separate manual
 opt-in. Missing or malformed input produces a safe unavailable report.
 
+Reports also retain up to 16 authentication observations using fixed phase and
+result names, together with final durable-cookie presence and refresh error codes.
+
 The new Release is uploaded completely before pruning. Only records owned by
 this report publisher, using its strict `runtime-*` naming and ownership marker,
 are eligible. Retention keeps the newest **15 published reports** and removes
@@ -459,6 +464,11 @@ When enabled, the runner:
 2. drops volatile cookies such as `_forum_session` and `cf_clearance`;
 3. relies on the login proof already completed in that same browser context;
 4. writes the latest durable cookie JSON back to `LITEFUPZL_COOKIES_JSON`.
+
+If the supplied credential contains `_t`, the final context must contain a
+nonblank `_t` before write-back or an `unchanged` result. Missing or empty values
+produce a refresh warning and preserve the existing Secret. The runner never
+substitutes the old `_t` for a missing final browser value.
 
 The durable `_t` can rotate while the authenticated browser context is active,
 which makes the repository's source value stale. The runner therefore must

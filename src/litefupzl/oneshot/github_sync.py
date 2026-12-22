@@ -59,6 +59,9 @@ def build_refresh_cookie_string(browser_cookies: list[dict], original_cookie_str
     Linux.do login credential is `_t`; browser-issued `_forum_session` and
     `cf_clearance` are session/environment-bound and can poison subsequent
     stateless GitHub Action runs when written back.
+
+    When `_t` was supplied, require a nonblank final context value before
+    falling back to original values for other cookies.
     """
     original_cookies = parse_cookies(original_cookie_string)
 
@@ -69,6 +72,12 @@ def build_refresh_cookie_string(browser_cookies: list[dict], original_cookie_str
         if not name or value is None:
             continue
         lookup[str(name)] = str(value)
+
+    if any(cookie.get("name") == "_t" for cookie in original_cookies):
+        if "_t" not in lookup:
+            raise CookieRefreshError("COOKIE_REFRESH_LOGIN_COOKIE_MISSING")
+        if not lookup["_t"].strip():
+            raise CookieRefreshError("COOKIE_REFRESH_LOGIN_COOKIE_EMPTY")
 
     parts = []
     for original_cookie in original_cookies:

@@ -18,9 +18,10 @@ SessionRunner = Callable[[SlotConfig, object, PublicRecorder], Awaitable[SlotRes
 
 
 def _should_retry_driver_crash(result: SlotResult) -> bool:
-    """Retry only before authenticated work can have rotated durable cookies."""
+    """Retry only while production cookies have not entered the browser."""
     return (
         WarningCode.BROWSER_DRIVER_CRASH.value in result.warning_codes
+        and not result.cookie_injection_started
         and not result.login_ok
         and not result.same_context_login_proof_ok
         and not result.cookie_refresh_ok

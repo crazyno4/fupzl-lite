@@ -63,6 +63,7 @@ class SlotResult:
     finished_at: str | None = None
     status: SlotStatus = SlotStatus.RUNTIME_ERROR
     login_ok: bool = False
+    cookie_injection_started: bool = False
     username_observed: bool = False
     security_preferences_ok: bool = False
     security_device_ok: bool = False

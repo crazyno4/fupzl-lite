@@ -44,6 +44,22 @@ RUN_OUTCOMES = {"success", "failure", "cancelled", "skipped"}
 RUN_STATUSES = {"success", "cf_blocked", "auth_failed", "runtime_error"}
 SLOT_STATUSES = set("success warning cf_blocked cookie_invalid account_blocked runtime_error".split())
 COOKIE_STATES = {"ok", "unchanged", "warning", "skipped"}
+LOGIN_PHASES = set(
+    "bootstrap bootstrap-cf-retry bootstrap-rate-limit rate-limit-cf-retry "
+    "home home-cf-retry home-rate-limit home-rate-limit-cf-retry "
+    "login-page login-page-cf-retry login-page-rate-limit login-page-rate-limit-cf-retry "
+    "http-only http http-rate-limit http-rate-limit-cf-retry cookie-rejected identity security".split()
+)
+LOGIN_STATES = set(
+    "OK CF_BLOCKED RATE_LIMITED COOKIE_INVALID PROOF_FAILED BROWSER_DRIVER_CRASHED "
+    "UNKNOWN MISSING EMPTY AMBIGUOUS".split()
+)
+COOKIE_REFRESH_CODES = set(
+    "COOKIE_REFRESH_LOGIN_COOKIE_PRESENT COOKIE_REFRESH_LOGIN_COOKIE_MISSING "
+    "COOKIE_REFRESH_LOGIN_COOKIE_EMPTY COOKIE_REFRESH_CONFIG_MISSING COOKIE_REFRESH_EMPTY "
+    "COOKIE_REFRESH_VALIDATION_FAILED DISABLED".split()
+)
+MAX_LOGIN_OBSERVATIONS = 16
 WARNING_CODES = set(
     "CF_BLOCKED READ_FAILED USER_INFO_UNAVAILABLE TOPIC_FETCH_FAILED "
     "NEW_TOPIC_POOL_EXHAUSTED NEW_TOPIC_TARGET_UNMET COOKIE_REFRESH_FAILED "
@@ -167,6 +183,22 @@ def _read_timeline(path: Path) -> tuple[dict[int, dict[str, Any]], str]:
                 level = event.get("level")
                 if event.get("step") == "cookie-refresh" and isinstance(status, str) and status in COOKIE_STATES:
                     fact["cookie_state"] = status
+                    fact["cookie_code"] = "unknown"
+                    code = event.get("code")
+                    if isinstance(code, str) and (
+                        code in COOKIE_REFRESH_CODES
+                        or re.fullmatch(r"COOKIE_REFRESH_HTTP_[1-5][0-9]{2}", code)
+                    ):
+                        fact["cookie_code"] = code
+                step = event.get("step")
+                code = event.get("code")
+                if isinstance(step, str) and step.startswith("login-") and step[6:] in LOGIN_PHASES:
+                    observations = fact.setdefault("login_observations", [])
+                    observations.append({
+                        "phase": step[6:],
+                        "state": _choice(code, LOGIN_STATES, "UNKNOWN").lower(),
+                    })
+                    del observations[:-MAX_LOGIN_OBSERVATIONS]
                 if (
                     isinstance(level, str)
                     and level in {"warning", "error"}
@@ -204,6 +236,13 @@ def _safe_slot(raw: Mapping[str, Any], timeline: Mapping[str, Any]) -> dict[str,
             "target_met": _boolean(raw.get("new_topic_target_met")) or False,
         },
         "cookie_refresh_state": cookie_state,
+        "cookie_refresh_code": timeline.get("cookie_code", "unknown"),
+        "durable_cookie_state": {
+            "COOKIE_REFRESH_LOGIN_COOKIE_PRESENT": "present",
+            "COOKIE_REFRESH_LOGIN_COOKIE_MISSING": "missing",
+            "COOKIE_REFRESH_LOGIN_COOKIE_EMPTY": "empty",
+        }.get(timeline.get("cookie_code"), "unknown"),
+        "login_observations": timeline.get("login_observations", []),
         "warning_count": min(
             10_000,
             summary_warning_count + int(timeline.get("warning_count", 0)),
@@ -359,6 +398,15 @@ def render_markdown(report: Mapping[str, Any]) -> str:
             f"device_proof={slot['device_proof_ok']}; cookie={slot['cookie_refresh_state']}; "
             f"warnings={slot['warning_count']}"
         )
+        lines.append(
+            f"  - Durable login cookie is `{slot['durable_cookie_state']}` "
+            f"with refresh result `{slot['cookie_refresh_code']}`"
+        )
+        if slot["login_observations"]:
+            observations = ", ".join(
+                f"`{item['phase']}={item['state']}`" for item in slot["login_observations"]
+            )
+            lines.append(f"  - Authentication observations are {observations}")
     if not report["slots"]:
         lines.append("No bounded slot summary was available.")
     return "\n".join(lines) + "\n"

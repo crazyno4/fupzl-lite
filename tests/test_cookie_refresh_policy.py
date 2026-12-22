@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -80,17 +81,18 @@ async def test_enabled_cookie_refresh_requires_admin_token_in_actions(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_enabled_cookie_refresh_without_github_context_is_a_local_noop(monkeypatch):
+async def test_enabled_cookie_refresh_requires_github_repository(monkeypatch):
     from litefupzl.oneshot import session
 
     monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)
     monkeypatch.delenv("LITEFUPZL_ACTIONS_ADMIN_TOKEN", raising=False)
     monkeypatch.delenv("FUCKPZL_ACTIONS_ADMIN_TOKEN", raising=False)
 
-    config = SimpleNamespace(cookie_refresh_enabled=True, cookies=["_t=old"], browser_name="chromium")
+    config = SimpleNamespace(cookie_refresh_enabled=True, cookies=["_t=old"], actions_admin_token="redacted")
     slot = SlotConfig(slot_index=1, slot_alias="slot-001", cookie="_t=old", duration_minutes=1)
 
-    assert await session._maybe_refresh_cookie_secret(object(), slot, config) is False
+    with pytest.raises(session.CookieRefreshError, match="COOKIE_REFRESH_CONFIG_MISSING"):
+        await session._maybe_refresh_cookie_secret(object(), slot, config)
 
 
 def test_cookie_refresh_failure_escalates_successful_slot_to_warning():
@@ -164,25 +166,116 @@ async def test_final_cookie_refresh_failure_marks_slot_warning(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_final_cookie_refresh_emits_terminal_marker_when_unchanged(monkeypatch):
-    from litefupzl.oneshot import session
+@pytest.mark.parametrize(
+    ("browser_cookies", "safe_code"),
+    [
+        pytest.param([], "COOKIE_REFRESH_LOGIN_COOKIE_MISSING", id="missing"),
+        pytest.param(
+            [{"name": "_forum_session", "value": "session-only"}],
+            "COOKIE_REFRESH_LOGIN_COOKIE_MISSING",
+            id="forum-session-only",
+        ),
+        pytest.param(
+            [{"name": "locale", "value": "zh"}],
+            "COOKIE_REFRESH_LOGIN_COOKIE_MISSING",
+            id="missing-with-other-cookie-changed",
+        ),
+        pytest.param([{"name": "_t", "value": None}], "COOKIE_REFRESH_LOGIN_COOKIE_MISSING", id="null"),
+        pytest.param([{"name": "_t", "value": ""}], "COOKIE_REFRESH_LOGIN_COOKIE_EMPTY", id="empty"),
+        pytest.param(
+            [{"name": "_t", "value": " \t\r\n "}],
+            "COOKIE_REFRESH_LOGIN_COOKIE_EMPTY",
+            id="whitespace",
+        ),
+    ],
+)
+async def test_final_cookie_refresh_rejects_invalid_context_login_cookie_without_writing(
+    monkeypatch, browser_cookies, safe_code
+):
+    from litefupzl.oneshot import github_sync, session
 
-    class Recorder:
-        def __init__(self):
-            self.events = []
+    monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
+    secret_writer = Mock()
+    monkeypatch.setattr(github_sync, "update_repository_secret", secret_writer)
+    original_cookie = "_t=old-token; locale=en"
+    cookie_strings = [original_cookie, "_t=second-token"]
+    config = SimpleNamespace(cookie_refresh_enabled=True, cookies=cookie_strings, actions_admin_token="redacted")
+    slot = SlotConfig(slot_index=1, slot_alias="slot-001", cookie=original_cookie, duration_minutes=1)
+    result = SlotResult(
+        slot_index=1,
+        slot_alias="slot-001",
+        started_at=utc_now_iso(),
+        status=SlotStatus.SUCCESS,
+    )
+    recorder = SimpleNamespace(emit=Mock())
+    context = SimpleNamespace(cookies=AsyncMock(return_value=browser_cookies))
 
-        def emit(self, slot, step, status, **kwargs):
-            self.events.append((slot, step, status, kwargs))
+    assert await session._finalize_cookie_refresh(context, slot, config, result, recorder) is False
 
-    config = SimpleNamespace(cookie_refresh_enabled=True, cookies=["_t=current"])
+    context.cookies.assert_awaited_once_with(["https://linux.do"])
+    secret_writer.assert_not_called()
+    assert config.cookies is cookie_strings
+    assert config.cookies == [original_cookie, "_t=second-token"]
+    assert slot.cookie == original_cookie
+    assert result.status is SlotStatus.WARNING
+    assert WarningCode.COOKIE_REFRESH_FAILED.value in result.warning_codes
+    recorder.emit.assert_called_once_with(
+        slot.slot_alias, "cookie-refresh", "warning", level="warning", code=safe_code
+    )
+
+
+@pytest.mark.asyncio
+async def test_final_cookie_refresh_context_failure_keeps_secret_and_config_cookies(monkeypatch):
+    from litefupzl.oneshot import github_sync, session
+
+    monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
+    secret_writer = Mock()
+    monkeypatch.setattr(github_sync, "update_repository_secret", secret_writer)
+    config = SimpleNamespace(cookie_refresh_enabled=True, cookies=["_t=old"], actions_admin_token="redacted")
+    slot = SlotConfig(slot_index=1, slot_alias="slot-001", cookie="_t=old", duration_minutes=1)
+    result = SlotResult(slot_index=1, slot_alias="slot-001", started_at=utc_now_iso())
+    recorder = SimpleNamespace(emit=Mock())
+    context = SimpleNamespace(cookies=AsyncMock(side_effect=RuntimeError("sensitive context details")))
+
+    assert await session._finalize_cookie_refresh(context, slot, config, result, recorder) is False
+
+    context.cookies.assert_awaited_once_with(["https://linux.do"])
+    secret_writer.assert_not_called()
+    assert config.cookies == ["_t=old"]
+    assert slot.cookie == "_t=old"
+    recorder.emit.assert_called_once_with(
+        slot.slot_alias, "cookie-refresh", "warning", level="warning", code="COOKIE_REFRESH_CONTEXT_RUNTIMEERROR"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("context_token", "expected_cookie", "expected_status", "expected_writes"),
+    [
+        ("current", "_t=current", "unchanged", 0),
+        ("rotated", "_t=rotated", "ok", 1),
+    ],
+)
+async def test_final_cookie_refresh_emits_login_cookie_present_after_context_check(
+    monkeypatch, context_token, expected_cookie, expected_status, expected_writes
+):
+    from litefupzl.oneshot import github_sync, session
+
+    monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
+    secret_writer = Mock()
+    monkeypatch.setattr(github_sync, "update_repository_secret", secret_writer)
+    config = SimpleNamespace(cookie_refresh_enabled=True, cookies=["_t=current"], actions_admin_token="redacted")
     slot = SlotConfig(slot_index=1, slot_alias="slot-001", cookie="_t=current", duration_minutes=1)
     result = SlotResult(slot_index=1, slot_alias="slot-001", started_at=utc_now_iso())
-    recorder = Recorder()
+    recorder = SimpleNamespace(emit=Mock())
+    context = SimpleNamespace(cookies=AsyncMock(return_value=[{"name": "_t", "value": context_token}]))
 
-    async def unchanged(*_args, **_kwargs):
-        return False
+    assert await session._finalize_cookie_refresh(context, slot, config, result, recorder) is True
 
-    monkeypatch.setattr(session, "_maybe_refresh_cookie_secret", unchanged)
-
-    assert await session._finalize_cookie_refresh(object(), slot, config, result, recorder) is True
-    assert any(event[1:3] == ("cookie-refresh", "unchanged") for event in recorder.events)
+    context.cookies.assert_awaited_once_with(["https://linux.do"])
+    assert secret_writer.call_count == expected_writes
+    assert config.cookies == [expected_cookie]
+    assert slot.cookie == expected_cookie
+    recorder.emit.assert_called_once_with(
+        slot.slot_alias, "cookie-refresh", expected_status, code="COOKIE_REFRESH_LOGIN_COOKIE_PRESENT"
+    )
