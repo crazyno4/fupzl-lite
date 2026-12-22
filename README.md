@@ -25,8 +25,8 @@ write action is the bounded mutual-like pass described below.
 - Camoufox `0.5.5`, Playwright `1.60.0`, the Camoufox browser asset, its
   SHA-256 digest, and the scheduled Ubuntu 24.04 runner are pinned.
 - A Playwright browser-driver crash is classified separately from an invalid
-  cookie and retried once only before authenticated proof; post-login crashes
-  are not blindly retried.
+  cookie and retried once only before credential injection begins. Later crashes
+  stop the slot because the server may already have consumed or rotated `_t`.
 - Scheduled oneshot runs use an OS-process watchdog so a wedged Playwright RPC cannot hold the job for hours.
 - A rotated durable cookie is synchronized from the final live browser context immediately before teardown, never from an early post-login candidate.
 - GitHub Actions run cleanup with recent-run retention.
@@ -75,8 +75,9 @@ python apps/litefupzl/cf_probe.py
 Authenticated diagnostics are manual tools. They can create a real browser
 session but do not persist a rotated production `_t`; the scheduled oneshot
 therefore never launches them automatically after a failure. The main runner
-retries only a classified pre-auth browser-driver crash; it does not retry a
-confirmed invalid cookie or a crash after authenticated proof.
+retries only a classified browser-driver crash before credential injection.
+Once login injection may have started, it preserves the failure without starting
+another browser authentication attempt.
 
 GitHub Actions launches `apps/litefupzl/watchdog.py`, which supervises the
 credentialed runner as a separate process group. The default hard limits are

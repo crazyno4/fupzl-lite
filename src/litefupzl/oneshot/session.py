@@ -306,6 +306,9 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
         result.browser_user_agent_windows_like = ua_summary["windows_like"]
 
         try:
+            # The login helper may inject credentials immediately. A later
+            # driver crash cannot prove that the server left the token intact.
+            result.cookie_injection_started = True
             login_state = await asyncio.wait_for(
                 _ensure_logged_in(
                     main_page,

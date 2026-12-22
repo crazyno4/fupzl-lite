@@ -118,7 +118,7 @@ async def test_slot_driver_crash_is_runtime_error_not_cookie_invalid(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_driver_crash_after_login_is_still_retryable_runtime_error(monkeypatch):
+async def test_driver_crash_after_login_cannot_retry_possibly_consumed_cookie(monkeypatch):
     from litefupzl.oneshot import session
 
     async def fake_create_browser_context(*, temp_profile, config):
@@ -147,7 +147,11 @@ async def test_driver_crash_after_login_is_still_retryable_runtime_error(monkeyp
     result = await session.run_slot_session(slot, config, recorder)
 
     assert result.status is SlotStatus.RUNTIME_ERROR
+    assert result.cookie_injection_started is True
     assert WarningCode.BROWSER_DRIVER_CRASH.value in result.warning_codes
+    from litefupzl.oneshot.orchestrator import _should_retry_driver_crash
+
+    assert _should_retry_driver_crash(result) is False
     assert not any(event.get("code") == "COOKIE_INVALID" for event in recorder.events)
 
 
@@ -239,6 +243,31 @@ async def test_orchestrator_does_not_retry_driver_crash_after_authenticated_proo
             status=SlotStatus.RUNTIME_ERROR,
             login_ok=True,
             same_context_login_proof_ok=True,
+            warning_codes=[WarningCode.BROWSER_DRIVER_CRASH.value],
+        )
+
+    monkeypatch.setattr(orchestrator, "load_oneshot_env", lambda: config)
+
+    assert await orchestrator.run_oneshot(session_runner=fake_session) == 2
+    assert attempts == [1]
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_does_not_retry_after_cookie_injection_before_proof(monkeypatch, tmp_path):
+    from litefupzl.oneshot import orchestrator
+
+    config = SimpleNamespace(cookies=["_t=synthetic"], duration_minutes=1, output_dir=tmp_path)
+    attempts = []
+
+    async def fake_session(slot, _config, _recorder):
+        attempts.append(slot.slot_index)
+        return SlotResult(
+            slot_index=slot.slot_index,
+            slot_alias=slot.slot_alias,
+            started_at="2026-08-21T00:00:00+00:00",
+            status=SlotStatus.RUNTIME_ERROR,
+            cookie_injection_started=True,
+            login_ok=False,
             warning_codes=[WarningCode.BROWSER_DRIVER_CRASH.value],
         )
 
