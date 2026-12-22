@@ -90,29 +90,84 @@ writes only redacted phase metadata to `watchdog_state.json`.
 
 ## Cookie format
 
-`LITEFUPZL_COOKIES_JSON` must be a JSON array of cookie strings:
+`LITEFUPZL_COOKIES_JSON` contains one or more account Cookie values. Every
+format below is accepted, and the legacy `FUCKPZL_ONESHOT_COOKIES_JSON` alias
+behaves the same way.
 
-```json
-["_t=<account1_redacted>"]
+### Bare `_t` value (recommended)
+
+Paste only the `_t` Cookie value, without the `_t=` prefix. Single account:
+
+```env
+LITEFUPZL_COOKIES_JSON=<account1_redacted>
 ```
 
-Multiple accounts are supported by adding more cookie strings to the same JSON
-array:
+Multiple accounts are separated by a newline, comma, pipe, or whitespace. Each
+bare value is converted to `_t=<value>` automatically:
 
-```json
-[
-  "_t=<account1_redacted>",
-  "_t=<account2_redacted>",
-  "_t=<account3_redacted>"
-]
+```text
+<account1_redacted>
+<account2_redacted>
+<account3_redacted>
 ```
 
-Use only the durable login cookie. Do not add short-lived browser/session
-cookies such as `_forum_session` or `cf_clearance`.
+```env
+LITEFUPZL_COOKIES_JSON=<account1_redacted>,<account2_redacted>,<account3_redacted>
+```
 
-The main run processes cookie slots sequentially. Each array item is
-assigned a public slot alias such as `slot-001`, `slot-002`, and so on. Probe
-commands are quick diagnostics and currently use only the first cookie slot.
+### Full Cookie header
+
+One account per line. Multiple Cookies for the same account stay on the same
+line separated by `;`:
+
+```env
+LITEFUPZL_COOKIES_JSON=_t=<account1_redacted>; _forum_session=<session_redacted>
+```
+
+```text
+_t=<account1_redacted>; _forum_session=<session1_redacted>
+_t=<account2_redacted>; _forum_session=<session2_redacted>
+```
+
+### JSON array
+
+Still fully supported. Bare `_t` values, full Cookie headers, and `_t=...`
+strings are all accepted as array items:
+
+```json
+["_t=<account1_redacted>", "_t=<account2_redacted>", "_t=<account3_redacted>"]
+```
+
+```json
+["<account1_redacted>", "<account2_redacted>"]
+```
+
+Use a JSON array when configuring multiple accounts in `.env.local`, because
+that file is parsed line by line and cannot hold a multi-line raw value.
+
+### JSON string
+
+A single account may also be supplied as a JSON string:
+
+```env
+LITEFUPZL_COOKIES_JSON="_t=<account1_redacted>"
+```
+
+### Behavior
+
+- Each parsed account string becomes one sequential slot: `slot-001`,
+  `slot-002`, and so on.
+- Cookie values are normalized to percent-encoded form, so raw and already
+  encoded `_t` values are interchangeable.
+- `_t=` is added only for bare values that do not contain `=`. A full Cookie
+  header such as `_t=...; _forum_session=...` is kept as supplied.
+- Use only the durable login Cookie `_t`. Do not add short-lived
+  browser/session Cookies such as `_forum_session` or `cf_clearance` to the
+  Secret.
+- Probe commands are quick diagnostics and currently use only the first slot.
+- In GitHub Actions Secrets and normal environment variables, a multi-line
+  Secret value can hold one bare `_t` value per line. In `.env.local`, use the
+  JSON array form for multiple accounts.
 
 ## GitHub Actions setup
 
@@ -126,21 +181,37 @@ backward-compatible fallback.
 
 #### `LITEFUPZL_COOKIES_JSON`
 
-Required. A JSON array of cookie strings used by the browser session.
+Required. One or more account Cookie values used by the browser session.
+Accepted formats are bare `_t` values, full Cookie headers, JSON strings, and
+JSON arrays; see [Cookie format](#cookie-format) for the complete rules.
 
-Single-account example:
+Single account Secret (paste only the `_t` value, no `_t=` prefix):
 
-```json
-["_t=<account1_redacted>"]
+```text
+<account1_redacted>
 ```
 
-Multi-account example:
+Multi-account Secret (one bare `_t` value per line):
+
+```text
+<account1_redacted>
+<account2_redacted>
+<account3_redacted>
+```
+
+Legacy JSON array (also the recommended form for `.env.local`):
 
 ```json
 [
   "_t=<account1_redacted>",
   "_t=<account2_redacted>"
 ]
+```
+
+Full Cookie header form:
+
+```text
+_t=<account1_redacted>; _forum_session=<session_redacted>
 ```
 
 #### `LITEFUPZL_ACTIONS_ADMIN_TOKEN`
