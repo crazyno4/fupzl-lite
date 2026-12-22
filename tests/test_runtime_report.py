@@ -293,6 +293,48 @@ def test_missing_sources_still_build_unavailable_reports(tmp_path):
     assert paths.json_path.parent != input_dir
 
 
+def test_report_keeps_bounded_login_diagnostics_without_sensitive_values(tmp_path):
+    events = [
+        {"slot": "slot-001", "step": "login-bootstrap", "status": "observed", "code": "PROOF_FAILED"}
+        for _ in range(report.MAX_LOGIN_OBSERVATIONS + 10)
+    ]
+    events += [
+        {"slot": "slot-001", "step": "login-cookie-rejected", "status": "observed", "code": "MISSING"},
+        {"slot": "slot-001", "step": "login-private-username", "status": "observed", "code": "private-token"},
+        {"slot": "slot-001", "step": "login-security", "status": "observed", "code": "private-token"},
+        {"slot": "slot-001", "step": "cookie-refresh", "status": "warning", "code": "COOKIE_REFRESH_LOGIN_COOKIE_MISSING"},
+    ]
+    input_dir = _write_inputs(tmp_path, {"slots": [{"slot_index": 1}]}, events, {})
+
+    built, paths = report.build_report(input_dir, tmp_path / "report", _env(tmp_path), now=NOW)
+
+    slot = built["slots"][0]
+    assert len(slot["login_observations"]) == report.MAX_LOGIN_OBSERVATIONS
+    assert slot["login_observations"][-2:] == [
+        {"phase": "cookie-rejected", "state": "missing"},
+        {"phase": "security", "state": "unknown"},
+    ]
+    assert slot["durable_cookie_state"] == "missing"
+    assert slot["cookie_refresh_code"] == "COOKIE_REFRESH_LOGIN_COOKIE_MISSING"
+    for path in (paths.json_path, paths.markdown_path):
+        content = path.read_text(encoding="utf-8")
+        assert "private-token" not in content
+        assert "private-username" not in content
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [(None, "unknown"), ("COOKIE_REFRESH_LOGIN_COOKIE_PRESENT", "present")],
+)
+def test_unchanged_report_requires_explicit_present_cookie_evidence(tmp_path, code, expected):
+    events = [{"slot": "slot-001", "step": "cookie-refresh", "status": "unchanged", "code": code}]
+    input_dir = _write_inputs(tmp_path, {"slots": [{"slot_index": 1}]}, events, {})
+
+    built, _ = report.build_report(input_dir, tmp_path / "report", _env(tmp_path), now=NOW)
+
+    assert built["slots"][0]["durable_cookie_state"] == expected
+
+
 def test_nested_json_values_never_prevent_safe_report_generation(tmp_path):
     input_dir = _write_inputs(
         tmp_path,

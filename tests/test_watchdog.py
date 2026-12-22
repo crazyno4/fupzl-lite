@@ -1,5 +1,8 @@
 import json
 import sys
+import time
+
+import pytest
 
 
 def _command(*lines: str, sleep_seconds: float = 0.0, exit_code: int = 0) -> list[str]:
@@ -155,3 +158,28 @@ def test_watchdog_bounds_cleanup_after_driver_crash(tmp_path):
     assert result == 124
     assert state["phase"] == "driver_crashed_cleanup"
     assert state["timeout_code"] == "COOKIE_STATE_UNCERTAIN_DRIVER_HANG"
+
+
+@pytest.mark.parametrize("phase", ["started", "finished"])
+def test_watchdog_has_independent_hard_limit_before_cookie_injection(tmp_path, phase):
+    from apps.litefupzl.watchdog import run_watchdog
+
+    started = time.monotonic()
+    result = run_watchdog(
+        command=_command(
+            f"2026-08-21T00:00:00Z | INFO | slot-001 login-prewarm {phase}",
+            sleep_seconds=30,
+        ),
+        output_dir=tmp_path,
+        startup_seconds=3,
+        pre_login_seconds=30,
+        prewarm_seconds=0.15,
+        termination_grace_seconds=0.1,
+        poll_seconds=0.01,
+    )
+
+    state = json.loads((tmp_path / "watchdog_state.json").read_text())
+    assert result == 124
+    assert time.monotonic() - started < 3
+    assert state["cookie_injection_started"] is False
+    assert state["timeout_code"] == "BROWSER_DRIVER_HANG_PRE_AUTH"

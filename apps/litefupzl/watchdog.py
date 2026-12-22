@@ -32,6 +32,7 @@ from litefupzl.oneshot.redaction import install_sensitive_output_guard, redact_t
 
 _DEFAULT_STARTUP_SECONDS = 300.0
 _DEFAULT_PRE_LOGIN_SECONDS = 600.0
+_DEFAULT_PREWARM_SECONDS = 120.0
 _DEFAULT_COOKIE_SYNC_SECONDS = 120.0
 _DEFAULT_DRIVER_CLEANUP_SECONDS = 60.0
 _DEFAULT_POST_LOGIN_GRACE_SECONDS = 600.0
@@ -175,6 +176,7 @@ def run_watchdog(
     output_dir: str | Path | None = None,
     startup_seconds: float | None = None,
     pre_login_seconds: float | None = None,
+    prewarm_seconds: float | None = None,
     cookie_sync_seconds: float | None = None,
     driver_cleanup_seconds: float | None = None,
     post_login_grace_seconds: float | None = None,
@@ -189,6 +191,9 @@ def run_watchdog(
     )
     pre_login_limit = pre_login_seconds or _positive_float_env(
         "LITEFUPZL_WATCHDOG_PRE_LOGIN_SECONDS", _DEFAULT_PRE_LOGIN_SECONDS
+    )
+    prewarm_limit = prewarm_seconds or _positive_float_env(
+        "LITEFUPZL_WATCHDOG_PREWARM_SECONDS", _DEFAULT_PREWARM_SECONDS
     )
     cookie_sync_limit = cookie_sync_seconds or _positive_float_env(
         "LITEFUPZL_WATCHDOG_COOKIE_SYNC_SECONDS", _DEFAULT_COOKIE_SYNC_SECONDS
@@ -250,10 +255,10 @@ def run_watchdog(
                     state.cookie_injection_started = True
                     state.cookie_checkpoint_complete = True
                 now = time.monotonic()
-                if state.phase in {
+                if state.phase in {"login_prewarm", "login_prewarmed"}:
+                    deadline = now + min(prewarm_limit, pre_login_limit)
+                elif state.phase in {
                     "driver_retry",
-                    "login_prewarm",
-                    "login_prewarmed",
                     "cookie_injection_started",
                     "cookie_injected",
                     "auth_navigation",

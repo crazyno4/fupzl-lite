@@ -49,6 +49,17 @@ _ONESHOT_LOGIN_TIMEOUT_SECONDS = 420
 _ONESHOT_BROWSER_SESSION_PROBE_TIMEOUT_SECONDS = 12
 _ONESHOT_TOPIC_TIMINGS_CONFIRM_TIMEOUT_SECONDS = 5
 _ONESHOT_VOLATILE_COOKIE_NAMES = {"_forum_session", "cf_clearance"}
+_LOGIN_PROBE_PHASES = {
+    "bootstrap", "bootstrap-cf-retry", "bootstrap-rate-limit", "rate-limit-cf-retry",
+    "home", "home-cf-retry", "home-rate-limit", "home-rate-limit-cf-retry",
+    "login-page", "login-page-cf-retry", "login-page-rate-limit",
+    "login-page-rate-limit-cf-retry", "http-only", "http", "http-rate-limit",
+    "http-rate-limit-cf-retry", "cookie-rejected", "identity", "security",
+}
+_LOGIN_PROBE_STATES = {
+    "ok", "cf_blocked", "rate_limited", "cookie_invalid", "proof_failed",
+    "browser_driver_crashed", "unknown", "missing", "empty", "ambiguous",
+}
 _BROWSER_DRIVER_FAILURE_MARKERS = (
     "connection closed while reading from the driver",
     "pipe closed by peer",
@@ -343,6 +354,7 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
             )
         if username is None:
             result.status = SlotStatus.COOKIE_INVALID
+            _emit_login_probe(recorder, slot.slot_alias, "identity", "missing")
             recorder.emit(slot.slot_alias, "identity", "failed", level="error", code="COOKIE_INVALID", public=False)
             recorder.emit(slot.slot_alias, "login-check", "failed", level="error", code="COOKIE_INVALID")
             return _finish_result(result)
@@ -351,6 +363,7 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
         recorder.emit(slot.slot_alias, "identity", "ok", code="USERNAME_PRESENT", public=False)
 
         security_state = await _probe_security_preferences_via_browser(main_page, username)
+        _emit_login_probe(recorder, slot.slot_alias, "security", security_state)
         if security_state == "cf_blocked":
             result.status = SlotStatus.CF_BLOCKED
             result.cf_seen = True
@@ -957,19 +970,23 @@ async def _ensure_logged_in(
     browser_state = await _require_authenticated_login_proof(main_page, slot_cookies, browser_state)
     if browser_state == "browser_driver_crashed":
         return browser_state
+    _emit_login_probe(recorder, slot_alias, "bootstrap", browser_state)
     if browser_state == "proof_failed":
         browser_state = "cookie_invalid"
-    _emit_login_probe(recorder, slot_alias, "bootstrap", browser_state)
-    if await _browser_rejected_login_cookie(main_page, browser_state):
+    if await _browser_rejected_login_cookie(
+        main_page, browser_state, recorder=recorder, slot_alias=slot_alias
+    ):
         return _cookie_invalid_or_driver_crash(main_page)
     if browser_state == "ok":
         return "ok"
     if browser_state == "cf_blocked":
         browser_state = await _retry_browser_login_after_cf_block(main_page, slot_cookies)
+        _emit_login_probe(recorder, slot_alias, "bootstrap-cf-retry", browser_state)
         if browser_state == "proof_failed":
             browser_state = "cookie_invalid"
-        _emit_login_probe(recorder, slot_alias, "bootstrap-cf-retry", browser_state)
-        if await _browser_rejected_login_cookie(main_page, browser_state):
+        if await _browser_rejected_login_cookie(
+            main_page, browser_state, recorder=recorder, slot_alias=slot_alias
+        ):
             return _cookie_invalid_or_driver_crash(main_page)
         if browser_state == "ok":
             return "ok"
@@ -978,18 +995,23 @@ async def _ensure_logged_in(
     if browser_state == "rate_limited":
         browser_state = await _retry_browser_login_after_rate_limit(main_page)
         browser_state = await _require_authenticated_login_proof(main_page, slot_cookies, browser_state)
+        _emit_login_probe(recorder, slot_alias, "bootstrap-rate-limit", browser_state)
         if browser_state == "proof_failed":
             browser_state = "cookie_invalid"
-        if await _browser_rejected_login_cookie(main_page, browser_state):
+        if await _browser_rejected_login_cookie(
+            main_page, browser_state, recorder=recorder, slot_alias=slot_alias
+        ):
             return _cookie_invalid_or_driver_crash(main_page)
         if browser_state == "ok":
             return "ok"
         if browser_state == "cf_blocked":
             browser_state = await _retry_browser_login_after_cf_block(main_page, slot_cookies)
+            _emit_login_probe(recorder, slot_alias, "rate-limit-cf-retry", browser_state)
             if browser_state == "proof_failed":
                 browser_state = "cookie_invalid"
-            _emit_login_probe(recorder, slot_alias, "rate-limit-cf-retry", browser_state)
-            if await _browser_rejected_login_cookie(main_page, browser_state):
+            if await _browser_rejected_login_cookie(
+                main_page, browser_state, recorder=recorder, slot_alias=slot_alias
+            ):
                 return _cookie_invalid_or_driver_crash(main_page)
             if browser_state == "ok":
                 return "ok"
@@ -1005,19 +1027,23 @@ async def _ensure_logged_in(
     browser_state = await _require_authenticated_login_proof(main_page, slot_cookies, browser_state)
     if browser_state == "browser_driver_crashed":
         return browser_state
+    _emit_login_probe(recorder, slot_alias, "home", browser_state)
     if browser_state == "proof_failed":
         browser_state = "cookie_invalid"
-    _emit_login_probe(recorder, slot_alias, "home", browser_state)
-    if await _browser_rejected_login_cookie(main_page, browser_state):
+    if await _browser_rejected_login_cookie(
+        main_page, browser_state, recorder=recorder, slot_alias=slot_alias
+    ):
         return _cookie_invalid_or_driver_crash(main_page)
     if browser_state == "ok":
         return "ok"
     if browser_state == "cf_blocked":
         browser_state = await _retry_browser_login_after_cf_block(main_page, slot_cookies)
+        _emit_login_probe(recorder, slot_alias, "home-cf-retry", browser_state)
         if browser_state == "proof_failed":
             browser_state = "cookie_invalid"
-        _emit_login_probe(recorder, slot_alias, "home-cf-retry", browser_state)
-        if await _browser_rejected_login_cookie(main_page, browser_state):
+        if await _browser_rejected_login_cookie(
+            main_page, browser_state, recorder=recorder, slot_alias=slot_alias
+        ):
             return _cookie_invalid_or_driver_crash(main_page)
         if browser_state == "ok":
             return "ok"
@@ -1026,18 +1052,23 @@ async def _ensure_logged_in(
     if browser_state == "rate_limited":
         browser_state = await _retry_browser_login_after_rate_limit(main_page)
         browser_state = await _require_authenticated_login_proof(main_page, slot_cookies, browser_state)
+        _emit_login_probe(recorder, slot_alias, "home-rate-limit", browser_state)
         if browser_state == "proof_failed":
             browser_state = "cookie_invalid"
-        if await _browser_rejected_login_cookie(main_page, browser_state):
+        if await _browser_rejected_login_cookie(
+            main_page, browser_state, recorder=recorder, slot_alias=slot_alias
+        ):
             return _cookie_invalid_or_driver_crash(main_page)
         if browser_state == "ok":
             return "ok"
         if browser_state == "cf_blocked":
             browser_state = await _retry_browser_login_after_cf_block(main_page, slot_cookies)
+            _emit_login_probe(recorder, slot_alias, "home-rate-limit-cf-retry", browser_state)
             if browser_state == "proof_failed":
                 browser_state = "cookie_invalid"
-            _emit_login_probe(recorder, slot_alias, "home-rate-limit-cf-retry", browser_state)
-            if await _browser_rejected_login_cookie(main_page, browser_state):
+            if await _browser_rejected_login_cookie(
+                main_page, browser_state, recorder=recorder, slot_alias=slot_alias
+            ):
                 return _cookie_invalid_or_driver_crash(main_page)
             if browser_state == "ok":
                 return "ok"
@@ -1053,19 +1084,23 @@ async def _ensure_logged_in(
     browser_state = await _require_authenticated_login_proof(main_page, slot_cookies, browser_state)
     if browser_state == "browser_driver_crashed":
         return browser_state
+    _emit_login_probe(recorder, slot_alias, "login-page", browser_state)
     if browser_state == "proof_failed":
         browser_state = "cookie_invalid"
-    _emit_login_probe(recorder, slot_alias, "login-page", browser_state)
-    if await _browser_rejected_login_cookie(main_page, browser_state):
+    if await _browser_rejected_login_cookie(
+        main_page, browser_state, recorder=recorder, slot_alias=slot_alias
+    ):
         return _cookie_invalid_or_driver_crash(main_page)
     if browser_state == "ok":
         return "ok"
     if browser_state == "cf_blocked":
         browser_state = await _retry_browser_login_after_cf_block(main_page, slot_cookies)
+        _emit_login_probe(recorder, slot_alias, "login-page-cf-retry", browser_state)
         if browser_state == "proof_failed":
             browser_state = "cookie_invalid"
-        _emit_login_probe(recorder, slot_alias, "login-page-cf-retry", browser_state)
-        if await _browser_rejected_login_cookie(main_page, browser_state):
+        if await _browser_rejected_login_cookie(
+            main_page, browser_state, recorder=recorder, slot_alias=slot_alias
+        ):
             return _cookie_invalid_or_driver_crash(main_page)
         if browser_state == "ok":
             return "ok"
@@ -1074,18 +1109,23 @@ async def _ensure_logged_in(
     if browser_state == "rate_limited":
         browser_state = await _retry_browser_login_after_rate_limit(main_page)
         browser_state = await _require_authenticated_login_proof(main_page, slot_cookies, browser_state)
+        _emit_login_probe(recorder, slot_alias, "login-page-rate-limit", browser_state)
         if browser_state == "proof_failed":
             browser_state = "cookie_invalid"
-        if await _browser_rejected_login_cookie(main_page, browser_state):
+        if await _browser_rejected_login_cookie(
+            main_page, browser_state, recorder=recorder, slot_alias=slot_alias
+        ):
             return _cookie_invalid_or_driver_crash(main_page)
         if browser_state == "ok":
             return "ok"
         if browser_state == "cf_blocked":
             browser_state = await _retry_browser_login_after_cf_block(main_page, slot_cookies)
+            _emit_login_probe(recorder, slot_alias, "login-page-rate-limit-cf-retry", browser_state)
             if browser_state == "proof_failed":
                 browser_state = "cookie_invalid"
-            _emit_login_probe(recorder, slot_alias, "login-page-rate-limit-cf-retry", browser_state)
-            if await _browser_rejected_login_cookie(main_page, browser_state):
+            if await _browser_rejected_login_cookie(
+                main_page, browser_state, recorder=recorder, slot_alias=slot_alias
+            ):
                 return _cookie_invalid_or_driver_crash(main_page)
             if browser_state == "ok":
                 return "ok"
@@ -1116,18 +1156,23 @@ async def _ensure_logged_in(
                 pass
             browser_state = await _wait_for_browser_login(main_page, timeout_seconds=12)
             browser_state = await _require_authenticated_login_proof(main_page, slot_cookies, browser_state)
+            _emit_login_probe(recorder, slot_alias, "http-rate-limit", browser_state)
             if browser_state == "proof_failed":
                 browser_state = "cookie_invalid"
-            if await _browser_rejected_login_cookie(main_page, browser_state):
+            if await _browser_rejected_login_cookie(
+                main_page, browser_state, recorder=recorder, slot_alias=slot_alias
+            ):
                 return _cookie_invalid_or_driver_crash(main_page)
             if browser_state == "ok":
                 return "ok"
             if browser_state == "cf_blocked":
                 browser_state = await _retry_browser_login_after_cf_block(main_page, slot_cookies)
+                _emit_login_probe(recorder, slot_alias, "http-rate-limit-cf-retry", browser_state)
                 if browser_state == "proof_failed":
                     browser_state = "cookie_invalid"
-                _emit_login_probe(recorder, slot_alias, "http-rate-limit-cf-retry", browser_state)
-                if await _browser_rejected_login_cookie(main_page, browser_state):
+                if await _browser_rejected_login_cookie(
+                    main_page, browser_state, recorder=recorder, slot_alias=slot_alias
+                ):
                     return _cookie_invalid_or_driver_crash(main_page)
                 if browser_state == "ok":
                     return "ok"
@@ -1171,11 +1216,20 @@ async def _ensure_logged_in(
     return _cookie_invalid_or_driver_crash(main_page)
 
 
-async def _browser_rejected_login_cookie(page, state: str) -> bool:
+async def _browser_rejected_login_cookie(
+    page,
+    state: str,
+    *,
+    recorder: PublicRecorder | None = None,
+    slot_alias: str | None = None,
+) -> bool:
     """Return True when the browser has proof that the supplied login cookie was cleared."""
     if state != "cookie_invalid":
         return False
-    return not await _browser_has_login_cookie(page)
+    rejected = not await _browser_has_login_cookie(page)
+    if rejected:
+        _emit_login_probe(recorder, slot_alias, "cookie-rejected", "missing")
+    return rejected
 
 
 def _emit_login_probe(
@@ -1184,9 +1238,10 @@ def _emit_login_probe(
     phase: str,
     state: str,
 ) -> None:
-    if recorder is None or slot_alias is None:
+    if recorder is None or slot_alias is None or phase not in _LOGIN_PROBE_PHASES:
         return
-    recorder.emit(slot_alias, f"login-{phase}", "observed", code=state.upper(), public=False)
+    safe_state = state if state in _LOGIN_PROBE_STATES else "unknown"
+    recorder.emit(slot_alias, f"login-{phase}", "observed", code=safe_state.upper())
 
 
 async def _retry_browser_login_after_cf_block(page, slot_cookies: list[dict]) -> str:
@@ -2161,7 +2216,7 @@ async def _maybe_refresh_cookie_secret(context, slot: SlotConfig, config) -> boo
     ) or os.environ.get("FUCKPZL_ACTIONS_ADMIN_TOKEN")
     repository = os.environ.get("GITHUB_REPOSITORY")
     if not repository:
-        return False
+        raise CookieRefreshError("COOKIE_REFRESH_CONFIG_MISSING")
     if not admin_token:
         raise CookieRefreshError("COOKIE_REFRESH_CONFIG_MISSING")
 
@@ -2211,7 +2266,13 @@ async def _finalize_cookie_refresh(
     if refreshed:
         result.cookie_refresh_ok = True
         slot.cookie = config.cookies[slot.slot_index - 1]
-        recorder.emit(slot.slot_alias, "cookie-refresh", "ok")
+        status = "ok"
     else:
-        recorder.emit(slot.slot_alias, "cookie-refresh", "unchanged")
+        status = "unchanged"
+    code = (
+        "COOKIE_REFRESH_LOGIN_COOKIE_PRESENT"
+        if any(cookie.get("name") == "_t" for cookie in parse_cookies(slot.cookie))
+        else None
+    )
+    recorder.emit(slot.slot_alias, "cookie-refresh", status, code=code)
     return True

@@ -80,7 +80,8 @@ confirmed invalid cookie or a crash after authenticated proof.
 
 GitHub Actions launches `apps/litefupzl/watchdog.py`, which supervises the
 credentialed runner as a separate process group. The default hard limits are
-five minutes for startup, ten minutes for pre-login/browser RPC work, the
+five minutes for startup, two minutes for anonymous prewarm and page replacement,
+ten minutes for subsequent pre-login/browser RPC work, the
 configured read duration plus ten minutes after authenticated login, two
 minutes for final Cookie synchronization after slot completion, and one minute
 for cleanup after a reported driver crash. A hard timeout exits nonzero and
@@ -348,6 +349,9 @@ Cookie/token values, usernames, full user agents, device names, IPs, locations,
 or topic identifiers. Existing detailed artifacts remain a separate manual
 opt-in. Missing or malformed input produces a safe unavailable report.
 
+Reports also retain up to 16 authentication observations using fixed phase and
+result names, together with final durable-cookie presence and refresh error codes.
+
 The new Release is uploaded completely before pruning. Only records owned by
 this report publisher, using its strict `runtime-*` naming and ownership marker,
 are eligible. Retention keeps the newest **15 published reports** and removes
@@ -459,6 +463,11 @@ When enabled, the runner:
 2. drops volatile cookies such as `_forum_session` and `cf_clearance`;
 3. relies on the login proof already completed in that same browser context;
 4. writes the latest durable cookie JSON back to `LITEFUPZL_COOKIES_JSON`.
+
+If the supplied credential contains `_t`, the final context must contain a
+nonblank `_t` before write-back or an `unchanged` result. Missing or empty values
+produce a refresh warning and preserve the existing Secret. The runner never
+substitutes the old `_t` for a missing final browser value.
 
 The durable `_t` can rotate while the authenticated browser context is active,
 which makes the repository's source value stale. The runner therefore must
