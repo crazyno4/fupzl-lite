@@ -9,6 +9,7 @@ import re
 import sys
 from dataclasses import dataclass
 
+from litefupzl.oneshot.cookie_input import parse_cookie_env_value
 from litefupzl.utils import normalize_cookie_value
 
 # Cookie names whose raw values must never reach public logs. `_t` is the
@@ -84,6 +85,21 @@ def _register_json_array_literals(raw: str | None, *, json_placeholder: str, ite
         _register_literal(str(item), item_placeholder, bucket)
 
 
+def _parsed_cookie_items(raw: str | None) -> list[str]:
+    """Parse the raw env value with the same rules the loader uses.
+
+    Bare `_t` values, full Cookie headers and JSON arrays all produce
+    `_t=<value>` style items; failures are ignored so redaction still covers
+    the raw literal.
+    """
+    if not raw:
+        return []
+    try:
+        return parse_cookie_env_value("LITEFUPZL_COOKIES_JSON", raw)
+    except ValueError:
+        return []
+
+
 def _json_escaped_variant(value: str | None) -> str | None:
     r"""Return the JSON-escaped body of a value when it differs from the raw form.
 
@@ -141,7 +157,7 @@ def register_sensitive_env_literals() -> None:
         # Additive: also cover each bare cookie value in raw and normalized
         # (percent-encoded) forms plus their JSON-escaped variants, so a value
         # logged without the `_t=` prefix or after normalization is still hidden.
-        for item in _json_array_items(raw):
+        for item in _parsed_cookie_items(raw):
             for cookie_value in _bare_cookie_values(item):
                 for form in (cookie_value, normalize_cookie_value(cookie_value)):
                     _register_literal(form, REDACTED_COOKIE, literals)
