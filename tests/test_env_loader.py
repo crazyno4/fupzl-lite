@@ -190,3 +190,94 @@ def test_new_topic_target_rejects_reversed_prefetch_range(monkeypatch):
 
     with pytest.raises(ValueError, match="topic_prefetch_max_pages"):
         load_oneshot_env()
+
+
+def test_cookie_env_accepts_raw_cookie_header_string(monkeypatch):
+    from litefupzl.oneshot.env_loader import load_oneshot_env
+
+    monkeypatch.setenv("LITEFUPZL_COOKIES_JSON", "_t=redacted; _forum_session=session-value")
+
+    config = load_oneshot_env()
+
+    assert config.cookies == ["_t=redacted; _forum_session=session-value"]
+
+
+def test_cookie_env_accepts_multiple_newline_separated_raw_cookie_headers(monkeypatch):
+    from litefupzl.oneshot.env_loader import load_oneshot_env
+
+    monkeypatch.setenv(
+        "LITEFUPZL_COOKIES_JSON",
+        "_t=first; _forum_session=session-a\n\n  _t=second  \n",
+    )
+
+    config = load_oneshot_env()
+
+    assert config.cookies == [
+        "_t=first; _forum_session=session-a",
+        "_t=second",
+    ]
+
+
+def test_cookie_env_rejects_malformed_json_instead_of_treating_it_as_raw(monkeypatch):
+    from litefupzl.oneshot.env_loader import load_oneshot_env
+
+    monkeypatch.setenv("LITEFUPZL_COOKIES_JSON", '["_t=redacted"')
+
+    with pytest.raises(ValueError, match="valid JSON array or cookie string"):
+        load_oneshot_env()
+
+
+def test_cookie_env_accepts_json_string_cookie(monkeypatch):
+    from litefupzl.oneshot.env_loader import load_oneshot_env
+
+    monkeypatch.setenv("LITEFUPZL_COOKIES_JSON", json.dumps("_t=redacted"))
+
+    config = load_oneshot_env()
+
+    assert config.cookies == ["_t=redacted"]
+
+
+def test_cookie_env_accepts_bare_t_token(monkeypatch):
+    from litefupzl.oneshot.env_loader import load_oneshot_env
+
+    monkeypatch.setenv("LITEFUPZL_COOKIES_JSON", "redacted-token")
+
+    config = load_oneshot_env()
+
+    assert config.cookies == ["_t=redacted-token"]
+
+
+def test_cookie_env_accepts_multiple_bare_t_tokens_with_delimiters(monkeypatch):
+    from litefupzl.oneshot.env_loader import load_oneshot_env
+
+    monkeypatch.setenv("LITEFUPZL_COOKIES_JSON", "first-token\n\n  second-token  \nthird-token,fourth-token|fifth-token")
+
+    config = load_oneshot_env()
+
+    assert config.cookies == [
+        "_t=first-token",
+        "_t=second-token",
+        "_t=third-token",
+        "_t=fourth-token",
+        "_t=fifth-token",
+    ]
+
+
+def test_cookie_env_accepts_bare_t_token_with_base64_padding(monkeypatch):
+    from litefupzl.oneshot.env_loader import load_oneshot_env
+
+    monkeypatch.setenv("LITEFUPZL_COOKIES_JSON", "abcdef==")
+
+    config = load_oneshot_env()
+
+    assert config.cookies == ["_t=abcdef%3D%3D"]
+
+
+def test_cookie_env_accepts_bare_t_tokens_inside_json_array(monkeypatch):
+    from litefupzl.oneshot.env_loader import load_oneshot_env
+
+    monkeypatch.setenv("LITEFUPZL_COOKIES_JSON", json.dumps(["first-token", "_t=second-token"]))
+
+    config = load_oneshot_env()
+
+    assert config.cookies == ["_t=first-token", "_t=second-token"]

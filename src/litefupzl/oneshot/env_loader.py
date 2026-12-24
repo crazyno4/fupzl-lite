@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 
 from litefupzl.config.defaults import SESSION_DURATION_MINUTES
+from litefupzl.oneshot.cookie_input import parse_cookie_env_value
 from litefupzl.oneshot.env_schema import CFProbeEnvConfig, OneShotEnvConfig
 from litefupzl.oneshot.redaction import install_sensitive_output_guard
 from litefupzl.utils import normalize_cookie_string
@@ -49,20 +50,12 @@ def _load_repo_env_files() -> None:
             os.environ.setdefault(key, value)
 
 
-def _load_json_array(primary_key: str, alias_keys: tuple[str, ...] = (), default: list[str] | None = None) -> list[str]:
+def _load_cookie_strings(primary_key: str, alias_keys: tuple[str, ...] = ()) -> list[str]:
     for key in (primary_key, *alias_keys):
         raw = os.environ.get(key)
         if not raw:
             continue
-        try:
-            parsed = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"{key} must be valid JSON array") from exc
-        if not isinstance(parsed, list):
-            raise ValueError(f"{key} must be a JSON array")
-        return [str(item) for item in parsed]
-    if default is not None:
-        return list(default)
+        return parse_cookie_env_value(key, raw)
     raise ValueError(f"Missing required environment variable: {primary_key}")
 
 
@@ -124,7 +117,7 @@ def load_oneshot_env() -> OneShotEnvConfig:
 
     cookies = [
         normalize_cookie_string(cookie)
-        for cookie in _load_json_array("LITEFUPZL_COOKIES_JSON", alias_keys=("FUCKPZL_ONESHOT_COOKIES_JSON",))
+        for cookie in _load_cookie_strings("LITEFUPZL_COOKIES_JSON", alias_keys=("FUCKPZL_ONESHOT_COOKIES_JSON",))
     ]
     actions_admin_token = os.environ.get("LITEFUPZL_ACTIONS_ADMIN_TOKEN") or os.environ.get(
         "FUCKPZL_ACTIONS_ADMIN_TOKEN"

@@ -16,3 +16,10 @@ warp-svc.log
 local-proxy.log
 .env
 .env.local
+
+# Local tooling state (never blanket-ignore .*, it would hide .github/)
+.ace-tool/
+.cursor/
+.history/
+.kombai/
+.qodo/

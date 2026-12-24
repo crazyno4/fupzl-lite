@@ -95,6 +95,46 @@ def test_non_ascii_username_redacted_after_json_serialization(monkeypatch):
     assert REDACTED_USERNAME in out
 
 
+def test_volatile_session_cookies_are_redacted_too():
+    from litefupzl.oneshot.redaction import mask_cookie
+
+    text = redact_text(
+        "header: _t=durable-value; _forum_session=session-value; cf_clearance=clearance-value"
+    )
+
+    assert "_t=<redacted>" in text
+    assert "_forum_session=<redacted>" in text
+    assert "cf_clearance=<redacted>" in text
+    for value in ("durable-value", "session-value", "clearance-value"):
+        assert value not in text
+
+    assert mask_cookie("cf_clearance=clearance-value") == "cf_clearance=<redacted>"
+
+
+def test_bare_cookie_value_from_raw_env_is_redacted(monkeypatch):
+    monkeypatch.setenv("LITEFUPZL_COOKIES_JSON", "bare-token-value")
+    register_sensitive_env_literals()
+
+    out = redact_text("cookie=bared bare-token-value")
+
+    assert "bare-token-value" not in out
+    assert REDACTED_COOKIE in out or REDACTED_COOKIES_JSON in out
+
+
+def test_raw_cookie_header_values_are_redacted(monkeypatch):
+    monkeypatch.setenv(
+        "LITEFUPZL_COOKIES_JSON",
+        "_t=durable-token; _forum_session=session-token; cf_clearance=clearance-token",
+    )
+    register_sensitive_env_literals()
+
+    out = redact_text("durable-token session-token clearance-token")
+
+    for value in ("durable-token", "session-token", "clearance-token"):
+        assert value not in out
+    assert out.count(REDACTED_COOKIE) == 3
+
+
 def test_load_oneshot_env_installs_output_guard(monkeypatch):
     from litefupzl.oneshot import env_loader
 
