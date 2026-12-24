@@ -185,6 +185,14 @@ Required. One or more account Cookie values used by the browser session.
 Accepted formats are bare `_t` values, full Cookie headers, JSON strings, and
 JSON arrays; see [Cookie format](#cookie-format) for the complete rules.
 
+If the oneshot reports `COOKIE_INVALID` and cookie refresh reports
+`COOKIE_REFRESH_LOGIN_COOKIE_MISSING`, replace the affected slot's `_t` with a
+current, valid Linux.do login cookie in this repository's Actions Secret. Repeat
+this for each fork whose oneshot is failing. The runner cannot restore a login
+cookie after the forum has invalidated it. After updating the secret, run a
+manual oneshot and check the redacted timeline for successful login and cookie
+refresh before relying on the schedule.
+
 Single account Secret (paste only the `_t` value, no `_t=` prefix):
 
 ```text

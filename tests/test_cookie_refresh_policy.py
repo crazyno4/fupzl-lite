@@ -279,3 +279,55 @@ async def test_final_cookie_refresh_emits_login_cookie_present_after_context_che
     recorder.emit.assert_called_once_with(
         slot.slot_alias, "cookie-refresh", expected_status, code="COOKIE_REFRESH_LOGIN_COOKIE_PRESENT"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "warning_codes", "expected_exit", "expected_summary"),
+    [
+        pytest.param(
+            SlotStatus.WARNING,
+            [WarningCode.COOKIE_REFRESH_FAILED.value],
+            2,
+            "runtime_error",
+            id="persistence-failure-fails-oneshot",
+        ),
+        pytest.param(
+            SlotStatus.WARNING,
+            [WarningCode.NEW_TOPIC_TARGET_UNMET.value],
+            0,
+            "success",
+            id="unrelated-warning-keeps-compatible-exit-code",
+        ),
+        pytest.param(
+            SlotStatus.COOKIE_INVALID,
+            [],
+            1,
+            "auth_failed",
+            id="login-failure-keeps-auth-exit-code",
+        ),
+    ],
+)
+async def test_cookie_refresh_failure_is_not_reported_as_successful_oneshot(
+    monkeypatch, tmp_path, status, warning_codes, expected_exit, expected_summary
+):
+    from litefupzl.oneshot import orchestrator
+
+    config = SimpleNamespace(output_dir=tmp_path, cookies=["_t=synthetic"], duration_minutes=1)
+    monkeypatch.setattr(orchestrator, "load_oneshot_env", lambda: config)
+
+    async def fake_session_runner(slot, _config, _recorder):
+        return SlotResult(
+            slot_index=slot.slot_index,
+            slot_alias=slot.slot_alias,
+            started_at=utc_now_iso(),
+            finished_at=utc_now_iso(),
+            status=status,
+            warning_codes=list(warning_codes),
+        )
+
+    exit_code = await orchestrator.run_oneshot(session_runner=fake_session_runner)
+
+    assert exit_code == expected_exit
+    summary = __import__("json").loads((tmp_path / "oneshot_summary.json").read_text(encoding="utf-8"))
+    assert summary["final_status"] == expected_summary

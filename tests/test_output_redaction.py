@@ -45,6 +45,42 @@ def test_register_sensitive_env_literals_redacts_all_three_groups(monkeypatch):
     assert REDACTED_USERNAME in text
 
 
+def test_diagnostic_details_redacted_before_recording_or_publishing(tmp_path, capsys):
+    from litefupzl.oneshot.logging import PublicRecorder, configure_public_logger
+    from litefupzl.oneshot.models import RunResult, utc_now_iso
+
+    recorder = PublicRecorder(tmp_path)
+    with configure_public_logger():
+        recorder.emit(
+            "slot-001", "login-http-observation", "observed",
+            code="Set-Cookie: _t=synthetic-new-value; Path=/",
+            url_category="https://example.invalid/?id=synthetic-query",
+            status_code=200,
+        )
+        recorder.emit(
+            "slot-001", "login-cookie-state", "observed",
+            code="private-only _t=synthetic-private-value", public=False,
+        )
+        recorder.emit(
+            "slot-001", "login-cookie-state", "observed", code="AFTER_NAVIGATION_MISSING",
+        )
+
+    timeline, _ = recorder.write_artifacts(RunResult(started_at=utc_now_iso()))
+    stderr = capsys.readouterr().err
+    stored = timeline.read_text(encoding="utf-8")
+    for output in (stderr, repr(recorder.timeline), stored):
+        assert "synthetic-new-value" not in output
+        assert "synthetic-private-value" not in output
+        assert "synthetic-query" not in output
+        assert "AFTER_NAVIGATION_MISSING" in output
+    assert "private-only" not in stderr
+    public, private, state = map(json.loads, stored.splitlines())
+    assert public["status_code"] == 200
+    assert public["url_category"] == "<redacted-url>"
+    assert private["public"] is False and "private-only" in private["code"]
+    assert state["code"] == "AFTER_NAVIGATION_MISSING"
+
+
 def test_install_sensitive_output_guard_hooks_print_and_stderr(monkeypatch):
     monkeypatch.setenv("LITEFUPZL_COOKIES_JSON", json.dumps(["_t=secret-cookie-value"]))
     monkeypatch.setenv("LITEFUPZL_ACTIONS_ADMIN_TOKEN", "secret-admin-token")

@@ -2,8 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-import pytest
-
+from litefupzl.discourse.http_bypass import PostActionResult
 
 def test_quota_math_per_slot():
     from litefupzl.actions.mutual_like import per_target_quota
@@ -112,7 +111,7 @@ def test_like_pass_skips_already_liked_and_likes_likeable_candidates(monkeypatch
 
     def fake_like(*args, post_id, **kwargs):
         liked_posts.append(post_id)
-        return mutual_like.PostActionResult(ok=True, already_acted=False, status_code=200)
+        return PostActionResult(ok=True, already_acted=False, status_code=200)
 
     monkeypatch.setattr(mutual_like, "like_post_via_post_actions", fake_like)
 
@@ -170,7 +169,7 @@ def test_like_pass_stops_on_rate_limit_without_raising(monkeypatch, tmp_path):
     monkeypatch.setattr(
         mutual_like,
         "like_post_via_post_actions",
-        lambda *args, **kwargs: mutual_like.PostActionResult(ok=False, already_acted=False, status_code=429, detail="rate limit"),
+        lambda *args, **kwargs: PostActionResult(ok=False, already_acted=False, status_code=429, detail="rate limit"),
     )
 
     recorder = PublicRecorder(tmp_path)
@@ -281,7 +280,7 @@ def test_public_logs_and_artifacts_do_not_include_sensitive_targets(monkeypatch,
     monkeypatch.setattr(
         mutual_like,
         "like_post_via_post_actions",
-        lambda *args, **kwargs: mutual_like.PostActionResult(ok=True, already_acted=False, status_code=200),
+        lambda *args, **kwargs: PostActionResult(ok=True, already_acted=False, status_code=200),
     )
 
     recorder = PublicRecorder(tmp_path)

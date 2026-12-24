@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import html as html_lib
 import json
+import math
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from urllib.parse import quote, urlencode
+from http.cookies import SimpleCookie
+from http.cookiejar import Cookie
+from urllib.parse import quote, urlencode, urlsplit
 
 from curl_cffi import requests
 
@@ -140,6 +143,281 @@ def _build_session(
     return session
 
 
+def create_authenticated_session(
+    cookies: list[dict], *, user_agent: str | None = None
+) -> requests.Session:
+    """Create one reusable HTTP session from the live browser cookie jar."""
+    session = requests.Session()
+    session.headers.update(_base_headers(_JSON_ACCEPT, user_agent=user_agent))
+    sync_cookies_from_browser(session, cookies)
+    return session
+
+
+def _cookie_domain_matches_linux_do(domain: str | None) -> bool:
+    normalized = (domain or "").lstrip(".").casefold()
+    return normalized == "linux.do" or normalized.endswith(".linux.do")
+
+
+def _cookie_expiration(cookie: dict) -> int | None:
+    raw_expires = cookie.get("expires")
+    if raw_expires is None:
+        return None
+    try:
+        expires = float(raw_expires)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(expires) or expires < 0:
+        return None
+    return int(expires)
+
+
+def _http_cookie_from_browser(cookie: dict) -> Cookie:
+    domain = str(cookie.get("domain") or "linux.do")
+    domain_specified = domain.startswith(".")
+    if not domain_specified:
+        domain = domain.lstrip(".")
+    expires = _cookie_expiration(cookie)
+    rest = {}
+    same_site = cookie.get("sameSite")
+    if same_site:
+        rest["SameSite"] = same_site
+    if cookie.get("httpOnly"):
+        rest["HttpOnly"] = None
+    return Cookie(
+        version=0,
+        name=str(cookie["name"]),
+        value=str(cookie["value"]),
+        port=None,
+        port_specified=False,
+        domain=domain,
+        domain_specified=domain_specified,
+        domain_initial_dot=domain.startswith("."),
+        path=str(cookie.get("path") or "/"),
+        path_specified=True,
+        secure=bool(cookie.get("secure", False)),
+        expires=expires,
+        discard=expires is None,
+        comment=None,
+        comment_url=None,
+        rest=rest,
+        rfc2109=False,
+    )
+
+
+def _clear_cookies(jar, predicate) -> None:
+    for cookie in list(jar):
+        if predicate(cookie):
+            jar.clear(cookie.domain, cookie.path, cookie.name)
+
+
+def _request_preserving_login_cookie(session, method: str, url: str, **kwargs):
+    """Keep a validated browser `_t` when a different HTTP client gets rejected."""
+    login_cookies = [
+        cookie
+        for cookie in session.cookies.jar
+        if cookie.name == "_t" and _cookie_domain_matches_linux_do(cookie.domain)
+    ]
+    response = getattr(session, method)(url, **kwargs)
+    if response.status_code >= 400 and login_cookies:
+        _clear_cookies(
+            session.cookies.jar,
+            lambda cookie: cookie.name == "_t" and _cookie_domain_matches_linux_do(cookie.domain),
+        )
+        for cookie in login_cookies:
+            if not cookie.is_expired():
+                session.cookies.jar.set_cookie(cookie)
+    return response
+
+
+def _cookie_applies_to_host(cookie: Cookie, hostname: str) -> bool:
+    domain = (cookie.domain or "").lstrip(".").casefold()
+    host = hostname.casefold()
+    if not domain:
+        return not cookie.domain_specified
+    if cookie.domain_specified:
+        return host == domain or host.endswith(f".{domain}")
+    return host == domain
+
+
+def _cookie_scope_domain(cookie: Cookie, request_host: str) -> tuple[str, bool]:
+    return (cookie.domain or request_host).lstrip(".").casefold(), bool(cookie.domain_specified)
+
+
+def _response_login_cookie_attributes(response, value: str) -> tuple[bool, str | None] | None:
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return None
+    get_list = getattr(headers, "get_list", None)
+    raw_headers = get_list("Set-Cookie") if callable(get_list) else []
+    if not raw_headers:
+        raw_value = headers.get("Set-Cookie")
+        raw_headers = [raw_value] if raw_value else []
+    for raw_header in raw_headers:
+        parsed = SimpleCookie()
+        try:
+            parsed.load(raw_header)
+        except (TypeError, ValueError):
+            continue
+        morsel = parsed.get("_t")
+        if morsel is not None and morsel.value == value:
+            same_site = {
+                "strict": "Strict",
+                "lax": "Lax",
+                "none": "None",
+            }.get(morsel["samesite"].casefold())
+            return bool(morsel["httponly"]), same_site
+    return None
+
+
+def _normalize_login_cookie_after_response(session: requests.Session, response) -> None:
+    """Apply root-path `_t` updates for this host without touching other scopes."""
+    status_code = getattr(response, "status_code", None)
+    if status_code is not None and status_code >= 400:
+        return
+    response_jar = getattr(getattr(response, "cookies", None), "jar", None)
+    if response_jar is None:
+        return
+    hostname = urlsplit(str(getattr(response, "url", ""))).hostname
+    if not hostname:
+        return
+    normalized_host = hostname.casefold()
+    if normalized_host.endswith(".linux.do"):
+        return
+    updated = [
+        cookie
+        for cookie in response_jar
+        if cookie.name == "_t"
+        and cookie.path == "/"
+        and _cookie_applies_to_host(cookie, hostname)
+    ]
+    if not updated:
+        return
+    latest_update = updated[-1]
+    scope_domain = _cookie_scope_domain(latest_update, hostname)
+    updated_values = {cookie.value for cookie in updated if cookie.value}
+    latest = next(
+        (
+            cookie
+            for cookie in reversed(list(session.cookies.jar))
+            if cookie.name == "_t"
+            and cookie.path == "/"
+            and cookie.value in updated_values
+            and _cookie_applies_to_host(cookie, hostname)
+            and _cookie_scope_domain(cookie, hostname) == scope_domain
+        ),
+        None,
+    )
+    if latest is not None:
+        attributes = _response_login_cookie_attributes(response, latest.value)
+        if attributes is not None:
+            http_only, same_site = attributes
+            if http_only:
+                latest._rest["HttpOnly"] = None
+            else:
+                latest._rest.pop("HttpOnly", None)
+                latest._rest.pop("http_only", None)
+            if same_site:
+                latest._rest["SameSite"] = same_site
+            else:
+                latest._rest.pop("SameSite", None)
+                latest._rest.pop("samesite", None)
+    _clear_cookies(
+        session.cookies.jar,
+        lambda cookie: cookie.name == "_t"
+        and cookie.path == "/"
+        and _cookie_applies_to_host(cookie, hostname)
+        and _cookie_scope_domain(cookie, hostname) == scope_domain,
+    )
+    if latest is not None and not latest.is_expired():
+        session.cookies.jar.set_cookie(latest)
+
+
+def sync_cookies_from_browser(session: requests.Session, cookies: list[dict]) -> None:
+    """Replace Linux.do cookies in the HTTP jar with the live browser values."""
+    _clear_cookies(session.cookies.jar, lambda cookie: _cookie_domain_matches_linux_do(cookie.domain))
+    for cookie in cookies:
+        name = cookie.get("name")
+        value = cookie.get("value")
+        if (
+            not name
+            or value is None
+            or (name == "_t" and not str(value).strip())
+            or not _cookie_domain_matches_linux_do(cookie.get("domain"))
+        ):
+            continue
+        session.cookies.jar.set_cookie(_http_cookie_from_browser(cookie))
+
+
+def cookies_for_browser(session: requests.Session) -> list[dict]:
+    """Return Linux.do cookies in the shape accepted by Playwright."""
+    session.cookies.jar.clear_expired_cookies()
+    result: list[dict] = []
+    for cookie in session.cookies.jar:
+        if not _cookie_domain_matches_linux_do(cookie.domain):
+            continue
+        item = {
+            "name": cookie.name,
+            "value": cookie.value,
+            "path": cookie.path,
+            "secure": cookie.secure,
+            "httpOnly": any(
+                key.casefold().replace("_", "") == "httponly"
+                for key in cookie._rest
+            ),
+        }
+        if cookie.domain_specified:
+            item["domain"] = cookie.domain
+        else:
+            item["url"] = f"https://{cookie.domain.lstrip('.')}{cookie.path}"
+        if cookie.expires is not None:
+            item["expires"] = cookie.expires
+        same_site = next(
+            (
+                value
+                for key, value in cookie._rest.items()
+                if key.casefold().replace("_", "") == "samesite"
+            ),
+            None,
+        )
+        if same_site:
+            item["sameSite"] = same_site
+        result.append(item)
+    return result
+
+
+def current_login_cookie(session: requests.Session) -> dict | None:
+    """Return the current site-root `_t` cookie with its original scope."""
+    candidates = [
+        cookie
+        for cookie in cookies_for_browser(session)
+        if cookie["name"] == "_t"
+        and cookie.get("path") == "/"
+        and (cookie.get("domain") or "linux.do").lstrip(".").casefold() == "linux.do"
+        and cookie.get("value")
+    ]
+    if len(candidates) != 1:
+        return None
+    return candidates[0]
+
+
+def _session_for_request(
+    cookies: list[dict],
+    *,
+    accept: str,
+    referer: str | None,
+    user_agent: str | None,
+    http_session: requests.Session | None,
+) -> requests.Session:
+    if http_session is None:
+        return _build_session(cookies, accept=accept, referer=referer, user_agent=user_agent)
+    http_session.headers.update(_base_headers(accept, referer=referer, user_agent=user_agent))
+    return http_session
+
+
+def _http_session_kwargs(http_session: requests.Session | None) -> dict[str, requests.Session]:
+    return {"http_session": http_session} if http_session is not None else {}
+
+
 def _extract_error_text(body: str) -> str:
     try:
         payload = json.loads(body)
@@ -153,7 +431,9 @@ def _extract_error_text(body: str) -> str:
 
 
 def _get_csrf_token(session: requests.Session) -> str | None:
-    response = session.get(
+    response = _request_preserving_login_cookie(
+        session,
+        "get",
         _CSRF_URL,
         impersonate=_impersonate_for_user_agent(session.headers.get("User-Agent")),
         timeout=20,
@@ -162,6 +442,7 @@ def _get_csrf_token(session: requests.Session) -> str | None:
             "X-Requested-With": "XMLHttpRequest",
         },
     )
+    _normalize_login_cookie_after_response(session, response)
     if response.status_code != 200:
         return None
     try:
@@ -176,19 +457,23 @@ def like_post_via_post_actions(
     *,
     topic_url: str,
     user_agent: str | None = None,
+    http_session: requests.Session | None = None,
 ) -> PostActionResult:
     """Submit a standard Discourse like request via /post_actions."""
-    session = _build_session(
+    session = _session_for_request(
         cookies,
         accept=_JSON_ACCEPT,
         referer=topic_url,
         user_agent=user_agent,
+        http_session=http_session,
     )
     csrf_token = _get_csrf_token(session)
     if not csrf_token:
         return PostActionResult(ok=False, already_acted=False, status_code=403, detail="csrf unavailable")
 
-    response = session.post(
+    response = _request_preserving_login_cookie(
+        session,
+        "post",
         _POST_ACTIONS_URL,
         impersonate=_impersonate_for_user_agent(session.headers.get("User-Agent")),
         timeout=20,
@@ -204,6 +489,7 @@ def like_post_via_post_actions(
             "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
         },
     )
+    _normalize_login_cookie_after_response(session, response)
     detail = response.text[:500]
     if response.status_code == 200:
         return PostActionResult(ok=True, already_acted=False, status_code=200, detail=detail)
@@ -215,10 +501,30 @@ def like_post_via_post_actions(
     return PostActionResult(ok=False, already_acted=False, status_code=response.status_code, detail=error_text)
 
 
-def fetch_json(cookies: list[dict], url: str, *, referer: str | None = None, user_agent: str | None = None) -> dict:
+def fetch_json(
+    cookies: list[dict],
+    url: str,
+    *,
+    referer: str | None = None,
+    user_agent: str | None = None,
+    http_session: requests.Session | None = None,
+) -> dict:
     """Fetch a JSON endpoint via curl_cffi using authenticated cookies."""
-    session = _build_session(cookies, accept=_JSON_ACCEPT, referer=referer, user_agent=user_agent)
-    response = session.get(url, impersonate=_impersonate_for_user_agent(user_agent), timeout=20)
+    session = _session_for_request(
+        cookies,
+        accept=_JSON_ACCEPT,
+        referer=referer,
+        user_agent=user_agent,
+        http_session=http_session,
+    )
+    response = _request_preserving_login_cookie(
+        session,
+        "get",
+        url,
+        impersonate=_impersonate_for_user_agent(user_agent),
+        timeout=20,
+    )
+    _normalize_login_cookie_after_response(session, response)
     if response.status_code != 200:
         raise RuntimeError(f"HTTP {response.status_code} for {url}")
     try:
@@ -227,18 +533,46 @@ def fetch_json(cookies: list[dict], url: str, *, referer: str | None = None, use
         raise RuntimeError(f"Invalid JSON from {url}") from exc
 
 
-def fetch_html(cookies: list[dict], url: str, *, referer: str | None = None, user_agent: str | None = None) -> str:
+def fetch_html(
+    cookies: list[dict],
+    url: str,
+    *,
+    referer: str | None = None,
+    user_agent: str | None = None,
+    http_session: requests.Session | None = None,
+) -> str:
     """Fetch an HTML endpoint via curl_cffi using authenticated cookies."""
-    session = _build_session(cookies, accept=_HTML_ACCEPT, referer=referer, user_agent=user_agent)
-    response = session.get(url, impersonate=_impersonate_for_user_agent(user_agent), timeout=20)
+    session = _session_for_request(
+        cookies,
+        accept=_HTML_ACCEPT,
+        referer=referer,
+        user_agent=user_agent,
+        http_session=http_session,
+    )
+    response = _request_preserving_login_cookie(
+        session,
+        "get",
+        url,
+        impersonate=_impersonate_for_user_agent(user_agent),
+        timeout=20,
+    )
+    _normalize_login_cookie_after_response(session, response)
     if response.status_code != 200:
         raise RuntimeError(f"HTTP {response.status_code} for {url}")
     return response.text
 
 
-def is_cookie_authenticated_via_http(cookies: list[dict], base_url: str, *, user_agent: str | None = None) -> bool:
+def is_cookie_authenticated_via_http(
+    cookies: list[dict],
+    base_url: str,
+    *,
+    user_agent: str | None = None,
+    http_session: requests.Session | None = None,
+) -> bool:
     """Check whether the provided cookie authenticates successfully in this environment."""
-    return probe_cookie_login_state_via_http(cookies, base_url, user_agent=user_agent) == "ok"
+    return probe_cookie_login_state_via_http(
+        cookies, base_url, user_agent=user_agent, **_http_session_kwargs(http_session)
+    ) == "ok"
 
 
 def _extract_current_user_from_payload(text: str) -> dict | None:
@@ -277,10 +611,22 @@ def _is_valid_json_payload(text: str) -> bool:
     return isinstance(payload, (dict, list))
 
 
-def probe_cookie_login_state_via_http(cookies: list[dict], base_url: str, *, user_agent: str | None = None) -> str:
+def probe_cookie_login_state_via_http(
+    cookies: list[dict],
+    base_url: str,
+    *,
+    user_agent: str | None = None,
+    http_session: requests.Session | None = None,
+) -> str:
     """Classify current cookie state as ok / cf_blocked / rate_limited / cookie_invalid."""
     try:
-        home_html = fetch_html(cookies, f"{base_url}/", referer=base_url, user_agent=user_agent)
+        home_html = fetch_html(
+            cookies,
+            f"{base_url}/",
+            referer=base_url,
+            user_agent=user_agent,
+            **_http_session_kwargs(http_session),
+        )
         if _is_cf_blocked_text(home_html):
             return "cf_blocked"
         if _is_rate_limited_text(home_html):
@@ -288,13 +634,22 @@ def probe_cookie_login_state_via_http(cookies: list[dict], base_url: str, *, use
     except Exception:
         pass
 
-    session = _build_session(cookies, accept=_JSON_ACCEPT, referer=base_url, user_agent=user_agent)
+    session = _session_for_request(
+        cookies,
+        accept=_JSON_ACCEPT,
+        referer=base_url,
+        user_agent=user_agent,
+        http_session=http_session,
+    )
     try:
-        response = session.get(
+        response = _request_preserving_login_cookie(
+            session,
+            "get",
             _SESSION_CURRENT_JSON_URL,
             impersonate=_impersonate_for_user_agent(user_agent),
             timeout=20,
         )
+        _normalize_login_cookie_after_response(session, response)
         if response.status_code == 200:
             if _extract_current_user_from_payload(response.text) is not None:
                 return "ok"
@@ -313,11 +668,14 @@ def probe_cookie_login_state_via_http(cookies: list[dict], base_url: str, *, use
         pass
 
     try:
-        response = session.get(
+        response = _request_preserving_login_cookie(
+            session,
+            "get",
             _NOTIFICATIONS_JSON_URL,
             impersonate=_impersonate_for_user_agent(user_agent),
             timeout=20,
         )
+        _normalize_login_cookie_after_response(session, response)
         if response.status_code == 200:
             if _is_valid_json_payload(response.text):
                 return "ok"
@@ -335,7 +693,13 @@ def probe_cookie_login_state_via_http(cookies: list[dict], base_url: str, *, use
         pass
 
     try:
-        html = fetch_html(cookies, f"{base_url}/notifications", referer=base_url, user_agent=user_agent)
+        html = fetch_html(
+            cookies,
+            f"{base_url}/notifications",
+            referer=base_url,
+            user_agent=user_agent,
+            http_session=session,
+        )
     except Exception:
         return "cookie_invalid"
     if _is_rate_limited_text(html):
@@ -377,15 +741,30 @@ def _extract_username_from_html(html: str) -> str | None:
     return None
 
 
-def extract_current_username_via_http(cookies: list[dict], base_url: str, *, user_agent: str | None = None) -> str | None:
+def extract_current_username_via_http(
+    cookies: list[dict],
+    base_url: str,
+    *,
+    user_agent: str | None = None,
+    http_session: requests.Session | None = None,
+) -> str | None:
     """Extract the current authenticated username from server-rendered HTML."""
-    session = _build_session(cookies, accept=_JSON_ACCEPT, referer=base_url, user_agent=user_agent)
+    session = _session_for_request(
+        cookies,
+        accept=_JSON_ACCEPT,
+        referer=base_url,
+        user_agent=user_agent,
+        http_session=http_session,
+    )
     try:
-        response = session.get(
+        response = _request_preserving_login_cookie(
+            session,
+            "get",
             _SESSION_CURRENT_JSON_URL,
             impersonate=_impersonate_for_user_agent(user_agent),
             timeout=20,
         )
+        _normalize_login_cookie_after_response(session, response)
         if response.status_code == 200:
             user = _extract_current_user_from_payload(response.text)
             username = user.get("username") if isinstance(user, dict) else None
@@ -395,7 +774,13 @@ def extract_current_username_via_http(cookies: list[dict], base_url: str, *, use
         pass
 
     try:
-        html = fetch_html(cookies, f"{base_url}/notifications", referer=base_url, user_agent=user_agent)
+        html = fetch_html(
+            cookies,
+            f"{base_url}/notifications",
+            referer=base_url,
+            user_agent=user_agent,
+            http_session=session,
+        )
     except Exception:
         return None
 
@@ -404,10 +789,23 @@ def extract_current_username_via_http(cookies: list[dict], base_url: str, *, use
     return _extract_username_from_html(html)
 
 
-def get_user_info_via_http(cookies: list[dict], base_url: str, username: str, *, user_agent: str | None = None) -> UserInfo:
+def get_user_info_via_http(
+    cookies: list[dict],
+    base_url: str,
+    username: str,
+    *,
+    user_agent: str | None = None,
+    http_session: requests.Session | None = None,
+) -> UserInfo:
     """Fetch user info without relying on browser JSON navigation."""
     url = f"{base_url}/u/{quote(username, safe='')}.json"
-    data = fetch_json(cookies, url, referer=base_url, user_agent=user_agent)
+    data = fetch_json(
+        cookies,
+        url,
+        referer=base_url,
+        user_agent=user_agent,
+        **_http_session_kwargs(http_session),
+    )
     user = data.get("user", {})
     return UserInfo(
         username=user.get("username", username),
@@ -417,9 +815,21 @@ def get_user_info_via_http(cookies: list[dict], base_url: str, username: str, *,
     )
 
 
-def get_latest_topics_via_http(cookies: list[dict], base_url: str, *, user_agent: str | None = None) -> list[Topic]:
+def get_latest_topics_via_http(
+    cookies: list[dict],
+    base_url: str,
+    *,
+    user_agent: str | None = None,
+    http_session: requests.Session | None = None,
+) -> list[Topic]:
     """Fetch latest unread/unseen topics via curl_cffi."""
-    data = fetch_json(cookies, f"{base_url}/latest.json", referer=base_url, user_agent=user_agent)
+    data = fetch_json(
+        cookies,
+        f"{base_url}/latest.json",
+        referer=base_url,
+        user_agent=user_agent,
+        **_http_session_kwargs(http_session),
+    )
     return _extract_topics(data, base_url, unread_only=True)
 
 
@@ -431,6 +841,7 @@ def get_latest_topics_pages_via_http(
     max_pages: int | None = None,
     minimum_unseen_topics: int = 0,
     user_agent: str | None = None,
+    http_session: requests.Session | None = None,
 ) -> list[Topic]:
     """Fetch, deduplicate, and optionally extend latest-topic pages."""
     initial_pages = max(1, int(pages))
@@ -441,7 +852,13 @@ def get_latest_topics_pages_via_http(
     for page in range(page_limit):
         url = f"{base_url}/latest.json" if page == 0 else f"{base_url}/latest.json?page={page}"
         try:
-            data = fetch_json(cookies, url, referer=base_url, user_agent=user_agent)
+            data = fetch_json(
+                cookies,
+                url,
+                referer=base_url,
+                user_agent=user_agent,
+                **_http_session_kwargs(http_session),
+            )
         except Exception:
             if page == 0:
                 raise
@@ -479,6 +896,7 @@ def fetch_user_actions_via_http(
     action_filter: str,
     offset: int = 0,
     user_agent: str | None = None,
+    http_session: requests.Session | None = None,
 ) -> list[dict]:
     """Fetch one page of a user's Discourse action feed."""
     query = urlencode(
@@ -488,7 +906,13 @@ def fetch_user_actions_via_http(
             "filter": str(action_filter),
         }
     )
-    data = fetch_json(cookies, f"{base_url}/user_actions.json?{query}", referer=base_url, user_agent=user_agent)
+    data = fetch_json(
+        cookies,
+        f"{base_url}/user_actions.json?{query}",
+        referer=base_url,
+        user_agent=user_agent,
+        **_http_session_kwargs(http_session),
+    )
     actions = data.get("user_actions", [])
     return actions if isinstance(actions, list) else []
 
@@ -500,9 +924,16 @@ def get_topic_detail_via_http(
     *,
     slug: str = "topic",
     user_agent: str | None = None,
+    http_session: requests.Session | None = None,
 ) -> dict:
     """Fetch topic detail JSON via curl_cffi."""
     topic_slug = slug or "topic"
     url = f"{base_url}/t/{quote(topic_slug, safe='')}/{topic_id}.json"
     referer = f"{base_url}/t/{quote(topic_slug, safe='')}/{topic_id}"
-    return fetch_json(cookies, url, referer=referer, user_agent=user_agent)
+    return fetch_json(
+        cookies,
+        url,
+        referer=referer,
+        user_agent=user_agent,
+        **_http_session_kwargs(http_session),
+    )

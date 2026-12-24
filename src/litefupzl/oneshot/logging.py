@@ -11,7 +11,7 @@ from typing import Iterator
 
 from loguru import logger
 
-from litefupzl.oneshot.models import RunResult, SlotEvent, utc_now_iso
+from litefupzl.oneshot.models import RunResult, SlotEvent, WarningCode, utc_now_iso
 from litefupzl.oneshot.redaction import redact_text
 
 
@@ -64,6 +64,13 @@ class PublicRecorder:
         public: bool = True,
     ) -> None:
         """Emit a redacted event to the timeline, and optionally to stderr."""
+        # The timeline is serialized directly, including events not sent to stderr.
+        if code is not None:
+            code = redact_text(code)
+        if browser_core is not None:
+            browser_core = redact_text(browser_core)
+        if url_category is not None:
+            url_category = redact_text(url_category)
         event = SlotEvent(
             ts=utc_now_iso(),
             slot=slot,
@@ -157,7 +164,13 @@ def tally_run_result(run_result: RunResult) -> None:
         else:
             run_result.runtime_error_slots += 1
 
-    if run_result.success_slots > 0 or run_result.warning_slots > 0:
+    cookie_refresh_failed = any(
+        WarningCode.COOKIE_REFRESH_FAILED.value in slot.warning_codes
+        for slot in run_result.slot_results
+    )
+    if cookie_refresh_failed:
+        run_result.final_status = "runtime_error"
+    elif run_result.success_slots > 0 or run_result.warning_slots > 0:
         run_result.final_status = "success"
     elif run_result.cf_blocked_slots > 0:
         run_result.final_status = "cf_blocked"

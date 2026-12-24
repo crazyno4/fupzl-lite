@@ -8,8 +8,12 @@ import platform
 import shutil
 import tempfile
 import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
-from urllib.parse import quote
+from threading import Event
+from urllib.parse import quote, urlsplit
 
 from playwright.async_api import async_playwright
 
@@ -19,10 +23,13 @@ from litefupzl.browser.fingerprint import build_context_options
 from litefupzl.browser.navigation import handle_cf_challenge, is_cf_challenge, prime_cf_challenge, random_delay, safe_goto, safe_reload
 from litefupzl.discourse import selectors
 from litefupzl.discourse.http_bypass import (
+    cookies_for_browser,
+    create_authenticated_session,
     extract_current_username_via_http,
     get_latest_topics_pages_via_http,
     get_user_info_via_http,
     probe_cookie_login_state_via_http,
+    sync_cookies_from_browser,
 )
 from litefupzl.discourse.models import Topic
 from litefupzl.exceptions import SessionFatalError
@@ -271,6 +278,7 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
 
     temp_profile = Path(tempfile.mkdtemp(prefix=f"litefupzl-{slot.slot_alias}-"))
     pw = context = main_page = json_page = None
+    http_session = None
     slot_start = time.monotonic()
     duration_seconds = slot.duration_minutes * 60
     deadline = slot_start + duration_seconds
@@ -301,6 +309,10 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
             tracker=timings_tracker,
         )
         browser_user_agent = await _get_browser_user_agent(main_page)
+        http_session = create_authenticated_session(
+            slot_cookies,
+            user_agent=browser_user_agent,
+        )
         ua_summary = _summarize_user_agent(browser_user_agent)
         result.browser_user_agent_linux_like = ua_summary["linux_like"]
         result.browser_user_agent_windows_like = ua_summary["windows_like"]
@@ -317,6 +329,8 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
                     slot_cookies=slot_cookies,
                     recorder=recorder,
                     slot_alias=slot.slot_alias,
+                    http_session=http_session,
+                    user_agent=browser_user_agent,
                 ),
                 timeout=_ONESHOT_LOGIN_TIMEOUT_SECONDS,
             )
@@ -349,7 +363,9 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
 
         username = await _extract_username(main_page)
         if username is None:
-            username = await asyncio.to_thread(
+            username = await _run_http_with_cookie_sync(
+                context,
+                http_session,
                 extract_current_username_via_http,
                 slot_cookies,
                 _BASE_URL,
@@ -480,7 +496,9 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
         recorder.emit(slot.slot_alias, "login-check", "ok")
 
         try:
-            user_info = await asyncio.to_thread(
+            user_info = await _run_http_with_cookie_sync(
+                context,
+                http_session,
                 get_user_info_via_http,
                 slot_cookies,
                 _BASE_URL,
@@ -498,7 +516,13 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
             return _finish_result(result)
 
         try:
-            topic_list = await _build_topic_queue(slot_cookies, config, user_agent=browser_user_agent)
+            topic_list = await _build_topic_queue(
+                slot_cookies,
+                config,
+                user_agent=browser_user_agent,
+                browser_context=context,
+                http_session=http_session,
+            )
         except Exception:
             topic_list = []
 
@@ -551,7 +575,9 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
                         result.new_topic_target - result.new_topics_confirmed,
                     )
                     initial_pages, max_pages = _topic_prefetch_page_range(config)
-                    refill = await asyncio.to_thread(
+                    refill = await _run_http_with_cookie_sync(
+                        context,
+                        http_session,
                         get_latest_topics_pages_via_http,
                         slot_cookies,
                         _BASE_URL,
@@ -701,6 +727,8 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
                     slot_alias=slot.slot_alias,
                     actor_username=username,
                     user_agent=browser_user_agent,
+                    browser_context=context,
+                    http_session=http_session,
                 )
 
         _reconcile_confirmed_new_topics(
@@ -749,6 +777,11 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
     finally:
         if context is not None and result.login_ok:
             await _finalize_cookie_refresh(context, slot, config, result, recorder)
+        if http_session is not None:
+            try:
+                http_session.close()
+            except Exception:
+                pass
         if json_page is not None:
             try:
                 await json_page.close()
@@ -951,6 +984,28 @@ async def _prewarm_and_replace_login_page(
     return login_page, prewarm_ready
 
 
+async def _probe_cookie_login_state_http(
+    context,
+    http_session,
+    function,
+    cookies,
+    base_url,
+    *,
+    user_agent: str | None = None,
+) -> str:
+    kwargs = {"user_agent": user_agent} if user_agent is not None else {}
+    if context is not None and http_session is not None:
+        return await _run_http_with_cookie_sync(
+            context,
+            http_session,
+            function,
+            cookies,
+            base_url,
+            **kwargs,
+        )
+    return await asyncio.to_thread(function, cookies, base_url, **kwargs)
+
+
 async def _ensure_logged_in(
     main_page,
     context,
@@ -959,6 +1014,8 @@ async def _ensure_logged_in(
     slot_cookies: list[dict] | None = None,
     recorder: PublicRecorder | None = None,
     slot_alias: str | None = None,
+    http_session=None,
+    user_agent: str | None = None,
 ) -> str:
     slot_cookies = slot_cookies or _normalize_cookie_dicts(cookie_string)
     _attach_session_current_observer(main_page)
@@ -1136,10 +1193,13 @@ async def _ensure_logged_in(
                 return "cf_blocked"
 
     try:
-        http_state = await asyncio.to_thread(
+        http_state = await _probe_cookie_login_state_http(
+            context,
+            http_session,
             probe_cookie_login_state_via_http,
             slot_cookies,
             _BASE_URL,
+            user_agent=user_agent,
         )
     except Exception:
         http_state = "cookie_invalid"
@@ -1181,10 +1241,13 @@ async def _ensure_logged_in(
                     return "ok"
                 if browser_state == "cf_blocked":
                     return "cf_blocked"
-            http_state = await asyncio.to_thread(
+            http_state = await _probe_cookie_login_state_http(
+                context,
+                http_session,
                 probe_cookie_login_state_via_http,
                 slot_cookies,
                 _BASE_URL,
+                user_agent=user_agent,
             )
             if http_state == "ok":
                 _emit_login_probe(recorder, slot_alias, "http-only", http_state)
@@ -1206,10 +1269,13 @@ async def _ensure_logged_in(
                 browser_state = "cookie_invalid"
             if browser_state == "ok":
                 return "ok"
-            http_state = await asyncio.to_thread(
+            http_state = await _probe_cookie_login_state_http(
+                context,
+                http_session,
                 probe_cookie_login_state_via_http,
                 slot_cookies,
                 _BASE_URL,
+                user_agent=user_agent,
             )
             if http_state == "ok":
                 _emit_login_probe(recorder, slot_alias, "http-only", http_state)
@@ -1328,18 +1394,205 @@ async def _bootstrap_cookie_session(
         return "unknown"
     if recorder is not None and slot_alias is not None:
         recorder.emit(slot_alias, "login-cookie-injection", "finished")
+        await _record_login_cookie_presence(context, recorder, slot_alias, "AFTER_INJECTION")
 
     if recorder is not None and slot_alias is not None:
         recorder.emit(slot_alias, "login-auth-navigation", "started")
+    response_observer = _attach_login_cookie_response_observer(page, recorder, slot_alias)
     try:
-        await safe_goto(page, _HOME_PROBE_URL, timeout=90_000)
-    except Exception as exc:
-        if _mark_browser_driver_failure(page, exc):
-            return "browser_driver_crashed"
-    if recorder is not None and slot_alias is not None:
-        recorder.emit(slot_alias, "login-auth-navigation", "finished")
+        try:
+            await safe_goto(page, _HOME_PROBE_URL, timeout=90_000)
+        except Exception as exc:
+            if _mark_browser_driver_failure(page, exc):
+                return "browser_driver_crashed"
+        if recorder is not None and slot_alias is not None:
+            recorder.emit(slot_alias, "login-auth-navigation", "finished")
+            await _record_login_cookie_presence(context, recorder, slot_alias, "AFTER_NAVIGATION")
 
-    return await _wait_for_browser_login(page, timeout_seconds=20)
+        state = await _wait_for_browser_login(page, timeout_seconds=20)
+        if recorder is not None and slot_alias is not None:
+            await _record_login_cookie_presence(context, recorder, slot_alias, "AFTER_LOGIN_PROBE")
+        return state
+    finally:
+        if response_observer is not None:
+            await response_observer()
+
+
+def _login_cookie_response_code(
+    status: int,
+    request_headers: dict,
+    response_headers,
+    *,
+    response_url: str | None = None,
+) -> str:
+    cookie_header = next(
+        (value for key, value in request_headers.items() if str(key).casefold() == "cookie"),
+        "",
+    )
+    cookie_sent = any(
+        separator and name.strip() == "_t"
+        for part in str(cookie_header).split(";")
+        for name, separator, _value in (part.strip().partition("="),)
+    )
+
+    if isinstance(response_headers, dict):
+        header_pairs = [
+            (name, value)
+            for name, values in response_headers.items()
+            for value in (values if isinstance(values, (list, tuple)) else [values])
+        ]
+    else:
+        header_pairs = [
+            (header.get("name", ""), header.get("value", ""))
+            for header in response_headers
+            if isinstance(header, dict)
+        ]
+
+    parsed_url = urlsplit(str(response_url or ""))
+    response_host = (parsed_url.hostname or "").casefold()
+    request_path = parsed_url.path or "/"
+    last_slash = request_path.rfind("/")
+    default_path = request_path[:last_slash] if last_slash > 0 else "/"
+    latest_by_scope = {}
+    for name, header in header_pairs:
+        if str(name).casefold() != "set-cookie":
+            continue
+        parser = SimpleCookie()
+        try:
+            parser.load(header)
+        except (CookieError, TypeError, ValueError):
+            continue
+        morsel = parser.get("_t")
+        if morsel is None:
+            continue
+
+        domain = morsel["domain"] or ""
+        normalized_domain = (domain or response_host).lstrip(".").casefold()
+        path = morsel["path"] or default_path
+        is_root_scope = path == "/" and normalized_domain == "linux.do"
+        scope = (normalized_domain, path, bool(domain))
+
+        expired = not morsel.value
+        max_age = morsel["max-age"]
+        if max_age:
+            try:
+                expired = expired or int(max_age) <= 0
+            except ValueError:
+                pass
+        expires = morsel["expires"]
+        if expires:
+            try:
+                expiration_time = parsedate_to_datetime(expires)
+                if expiration_time.tzinfo is None:
+                    expiration_time = expiration_time.replace(tzinfo=timezone.utc)
+                expired = expired or expiration_time <= datetime.now(timezone.utc)
+            except (TypeError, ValueError, OverflowError):
+                pass
+
+        action = "DELETE" if expired else "SET"
+        scope_name = "ROOT" if is_root_scope else "OTHER_SCOPE"
+        latest_by_scope[scope] = f"{action}_T_{scope_name}"
+
+    response_cookie = "+".join(sorted(set(latest_by_scope.values()))) or "NO_SET_T"
+    try:
+        status_code = int(status)
+    except (TypeError, ValueError, OverflowError):
+        status_code = 0
+    status_label = str(status_code) if 100 <= status_code <= 599 else "UNKNOWN"
+    request_cookie = "SENT" if cookie_sent else "ABSENT"
+    return f"HTTP_{status_label}_REQ_T_{request_cookie}_{response_cookie}"
+
+
+def _attach_login_cookie_response_observer(page, recorder, slot_alias):
+    if recorder is None or slot_alias is None:
+        return None
+
+    pending_tasks = set()
+    observer_active = True
+
+    async def record_response(response) -> None:
+        try:
+            parsed = urlsplit(response.url)
+            if (parsed.hostname or "").casefold() not in {"linux.do", "www.linux.do"}:
+                return
+            categories = {
+                "/": "HOME",
+                "/session/current.json": "SESSION",
+                "/notifications": "NOTIFICATIONS",
+            }
+            category = categories.get(parsed.path)
+            if category is None:
+                return
+            status_code = int(response.status)
+            if not 100 <= status_code <= 599:
+                return
+            request_headers = await response.request.all_headers()
+            response_headers = await response.headers_array()
+            code = _login_cookie_response_code(
+                status_code,
+                request_headers,
+                response_headers,
+                response_url=response.url,
+            )
+            recorder.emit(
+                slot_alias,
+                "login-http-observation",
+                "observed",
+                code=f"{category}_{code}",
+                status_code=status_code,
+            )
+        except Exception:
+            return
+
+    def on_response(response) -> None:
+        if not observer_active:
+            return
+        coroutine = record_response(response)
+        try:
+            task = asyncio.create_task(coroutine)
+        except RuntimeError:
+            coroutine.close()
+            return
+        pending_tasks.add(task)
+
+    async def stop_observing() -> None:
+        nonlocal observer_active
+        observer_active = False
+        try:
+            page.remove_listener("response", on_response)
+        except Exception:
+            pass
+        while pending_tasks:
+            tasks = tuple(pending_tasks)
+            await asyncio.gather(*tasks, return_exceptions=True)
+            pending_tasks.difference_update(tasks)
+
+    try:
+        page.on("response", on_response)
+    except Exception:
+        return None
+    return stop_observing
+
+
+async def _record_login_cookie_presence(context, recorder, slot_alias, checkpoint: str) -> None:
+    try:
+        cookies = await context.cookies([_BASE_URL])
+        present = any(
+            cookie.get("name") == "_t"
+            and str(cookie.get("value") or "").strip()
+            and (cookie.get("domain") or "").lstrip(".").casefold() == "linux.do"
+            and cookie.get("path", "/") == "/"
+            for cookie in cookies
+        )
+        state = "PRESENT" if present else "MISSING"
+    except Exception:
+        state = "INCONCLUSIVE"
+    checkpoints = {"AFTER_INJECTION", "AFTER_NAVIGATION", "AFTER_LOGIN_PROBE"}
+    safe_checkpoint = checkpoint if checkpoint in checkpoints else "UNKNOWN"
+    try:
+        recorder.emit(slot_alias, "login-cookie-state", "observed", code=f"{safe_checkpoint}_{state}")
+    except Exception:
+        return
 
 
 async def _wait_for_browser_login(page, *, timeout_seconds: int) -> str:
@@ -1979,18 +2232,158 @@ async def _extract_username(page) -> str | None:
     return None
 
 
-async def _build_topic_queue(slot_cookies: list[dict], config, *, user_agent: str | None = None) -> list[Topic]:
+def _is_linux_do_cookie(cookie: dict) -> bool:
+    domain = str(cookie.get("domain") or "").lstrip(".").casefold()
+    return domain == "linux.do" or domain.endswith(".linux.do")
+
+
+def _cookie_jar_identity(cookie: dict) -> tuple[str, str, bool, str] | None:
+    name = cookie.get("name")
+    domain = str(cookie.get("domain") or "")
+    if not name or not domain:
+        return None
+    return (
+        str(name),
+        domain.lstrip(".").casefold(),
+        domain.startswith("."),
+        str(cookie.get("path") or "/"),
+    )
+
+
+def _cookie_jar_state(cookie: dict) -> tuple[object, ...]:
+    return tuple(
+        cookie.get(key)
+        for key in ("value", "secure", "httpOnly", "sameSite", "expires")
+    )
+
+
+async def _sync_http_cookies_to_browser(
+    context,
+    http_session,
+    browser_baseline: list[dict] | None = None,
+) -> None:
+    """Merge HTTP rotations without overwriting cookies the browser changed meanwhile."""
+    existing = await context.cookies()
+    baseline = browser_baseline if browser_baseline is not None else existing
+    baseline_by_id = {
+        identity: cookie
+        for cookie in baseline
+        if _is_linux_do_cookie(cookie) and (identity := _cookie_jar_identity(cookie))
+    }
+    browser_by_id = {
+        identity: cookie
+        for cookie in existing
+        if _is_linux_do_cookie(cookie) and (identity := _cookie_jar_identity(cookie))
+    }
+    merged_by_id = {
+        identity: cookie
+        for cookie in cookies_for_browser(http_session)
+        if (identity := _cookie_jar_identity(cookie))
+    }
+    changed_by_browser = {
+        identity
+        for identity in baseline_by_id.keys() | browser_by_id.keys()
+        if (
+            baseline_by_id.get(identity) is None
+            or browser_by_id.get(identity) is None
+            or _cookie_jar_state(baseline_by_id[identity]) != _cookie_jar_state(browser_by_id[identity])
+        )
+    }
+    for identity in changed_by_browser:
+        if identity in browser_by_id:
+            merged_by_id[identity] = browser_by_id[identity]
+        else:
+            merged_by_id.pop(identity, None)
+
+    for identity, cookie in baseline_by_id.items():
+        if identity[0] == "_t" and identity not in changed_by_browser and identity not in merged_by_id:
+            merged_by_id[identity] = cookie
+
+    to_clear = {
+        identity: cookie
+        for cookie in existing
+        if _is_linux_do_cookie(cookie) and (identity := _cookie_jar_identity(cookie))
+    }
+    for identity, cookie in to_clear.items():
+        if identity in merged_by_id or identity in {
+            *baseline_by_id.keys(),
+            *(_cookie_jar_identity(item) for item in cookies_for_browser(http_session)),
+        }:
+            await context.clear_cookies(
+                name=identity[0],
+                domain=str(cookie["domain"]),
+                path=identity[3],
+            )
+
+    if merged_by_id:
+        await context.add_cookies(list(merged_by_id.values()))
+
+
+async def _run_http_with_cookie_sync(
+    context,
+    http_session,
+    function,
+    *args,
+    cooperative_cancel: bool = False,
+    **kwargs,
+):
+    """Run an HTTP helper with live browser cookies and propagate rotations back."""
+    browser_baseline = await context.cookies()
+    sync_cookies_from_browser(http_session, browser_baseline)
+    stop_event = Event() if cooperative_cancel else None
+    if stop_event is not None:
+        kwargs["stop_event"] = stop_event
+    worker = asyncio.create_task(
+        asyncio.to_thread(function, *args, http_session=http_session, **kwargs)
+    )
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError as cancelled_error:
+        if stop_event is not None:
+            stop_event.set()
+        while not worker.done():
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        # Finish the worker and preserve cancellation only after its jar is stable.
+        raise cancelled_error
+    finally:
+        await _sync_http_cookies_to_browser(context, http_session, browser_baseline)
+
+
+async def _build_topic_queue(
+    slot_cookies: list[dict],
+    config,
+    *,
+    user_agent: str | None = None,
+    browser_context=None,
+    http_session=None,
+) -> list[Topic]:
     """Build a read-only topic queue from latest unread/unseen topics."""
     initial_pages, max_pages = _topic_prefetch_page_range(config)
-    topics = await asyncio.to_thread(
-        get_latest_topics_pages_via_http,
+    args = (
         slot_cookies,
         _BASE_URL,
-        pages=initial_pages,
-        max_pages=max_pages,
-        minimum_unseen_topics=_new_topic_target(config),
-        user_agent=user_agent,
     )
+    kwargs = {
+        "pages": initial_pages,
+        "max_pages": max_pages,
+        "minimum_unseen_topics": _new_topic_target(config),
+        "user_agent": user_agent,
+    }
+    if browser_context is not None and http_session is not None:
+        topics = await _run_http_with_cookie_sync(
+            browser_context,
+            http_session,
+            get_latest_topics_pages_via_http,
+            *args,
+            **kwargs,
+        )
+    else:
+        topics = await asyncio.to_thread(get_latest_topics_pages_via_http, *args, **kwargs)
     topics.sort(key=lambda topic: not _is_countable_new_topic(topic))
     return topics
 
@@ -2032,18 +2425,32 @@ async def _run_midpoint_mutual_like_pass(
     slot_alias: str,
     actor_username: str | None,
     user_agent: str | None = None,
+    browser_context=None,
+    http_session=None,
 ) -> MutualLikeResult:
     """Run the opt-in mutual-like pass and record only redacted events."""
-    like_result = await asyncio.to_thread(
-        run_mutual_like_pass,
+    args = (
         slot_cookies,
         _BASE_URL,
         list(getattr(config, "mutual_like_users", []) or []),
-        actor_username=actor_username,
-        recorder=recorder,
-        slot_alias=slot_alias,
-        user_agent=user_agent,
     )
+    kwargs = {
+        "actor_username": actor_username,
+        "recorder": recorder,
+        "slot_alias": slot_alias,
+        "user_agent": user_agent,
+    }
+    if browser_context is not None and http_session is not None:
+        like_result = await _run_http_with_cookie_sync(
+            browser_context,
+            http_session,
+            run_mutual_like_pass,
+            *args,
+            cooperative_cancel=True,
+            **kwargs,
+        )
+    else:
+        like_result = await asyncio.to_thread(run_mutual_like_pass, *args, **kwargs)
 
     result.mutual_like_enabled = like_result.enabled
     result.mutual_like_target_count = like_result.target_count

@@ -10,9 +10,9 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from threading import Event
 
 from litefupzl.discourse.http_bypass import (
-    PostActionResult,
     fetch_user_actions_via_http,
     get_topic_detail_via_http,
     like_post_via_post_actions,
@@ -76,6 +76,7 @@ def collect_candidates_for_target(
     target_alias: str,
     now: datetime | None = None,
     user_agent: str | None = None,
+    http_session=None,
 ) -> list[MutualLikeCandidate]:
     """Fetch recent replies and topic first-post candidates for one target."""
     reference_now = _as_utc(now or datetime.now(timezone.utc))
@@ -97,6 +98,7 @@ def collect_candidates_for_target(
                 action_filter=action_filter,
                 offset=offset,
                 user_agent=user_agent,
+                **({"http_session": http_session} if http_session is not None else {}),
             )
             if not actions:
                 break
@@ -171,10 +173,18 @@ def get_post_like_state_via_http(
     kind: str,
     actor_username: str | None = None,
     user_agent: str | None = None,
+    http_session=None,
 ) -> PostLikeState:
     """Inspect topic detail and return whether a candidate post is likeable."""
     try:
-        data = get_topic_detail_via_http(cookies, base_url, topic_id, slug=topic_slug, user_agent=user_agent)
+        data = get_topic_detail_via_http(
+            cookies,
+            base_url,
+            topic_id,
+            slug=topic_slug,
+            user_agent=user_agent,
+            **({"http_session": http_session} if http_session is not None else {}),
+        )
     except Exception as exc:
         status = _status_from_exception(exc)
         is_challenge = _is_challenge_exception(exc)
@@ -222,6 +232,8 @@ def run_mutual_like_pass(
     slot_alias: str,
     user_agent: str | None = None,
     now: datetime | None = None,
+    http_session=None,
+    stop_event: Event | None = None,
 ) -> MutualLikeResult:
     """Run one bounded mutual-like pass for a single slot."""
     usernames = _normalize_usernames(target_usernames)
@@ -233,6 +245,8 @@ def run_mutual_like_pass(
     result = MutualLikeResult(enabled=True, target_count=len(usernames), quota_per_target=quota)
 
     for target_index, username in enumerate(usernames, start=1):
+        if stop_event is not None and stop_event.is_set():
+            return result
         if actor_username and username.casefold() == actor_username.casefold():
             continue
 
@@ -246,6 +260,7 @@ def run_mutual_like_pass(
                 target_alias=target_alias,
                 now=reference_now,
                 user_agent=user_agent,
+                **({"http_session": http_session} if http_session is not None else {}),
             )
         except Exception as exc:
             status = _status_from_exception(exc)
@@ -273,6 +288,8 @@ def run_mutual_like_pass(
             continue
 
         for candidate in candidates:
+            if stop_event is not None and stop_event.is_set():
+                return result
             if liked_for_target >= quota or result.liked_count >= MAX_LIKES_PER_SLOT:
                 break
 
@@ -286,6 +303,7 @@ def run_mutual_like_pass(
                 kind=candidate.kind,
                 actor_username=actor_username,
                 user_agent=user_agent,
+                **({"http_session": http_session} if http_session is not None else {}),
             )
             artifact.update(
                 {
@@ -313,12 +331,15 @@ def run_mutual_like_pass(
                 result.artifacts.append(artifact)
                 continue
 
+            if stop_event is not None and stop_event.is_set():
+                return result
             topic_url = f"{base_url}/t/{candidate.topic_slug}/{candidate.topic_id}"
             action_result = like_post_via_post_actions(
                 cookies,
                 post_id=post_id,
                 topic_url=topic_url,
                 user_agent=user_agent,
+                **({"http_session": http_session} if http_session is not None else {}),
             )
             artifact.update(
                 {

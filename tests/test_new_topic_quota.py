@@ -23,6 +23,31 @@ class _AsyncClosable:
         return None
 
 
+class _BrowserContext(_AsyncClosable):
+    def __init__(self):
+        self._cookies = [
+            {"name": "_t", "value": "redacted", "domain": "linux.do", "path": "/"}
+        ]
+
+    async def cookies(self):
+        return [dict(cookie) for cookie in self._cookies]
+
+    async def clear_cookies(self, *, name=None, domain=None, path=None):
+        self._cookies = [
+            cookie
+            for cookie in self._cookies
+            if not (
+                cookie.get("name") == name
+                and cookie.get("domain") == domain
+                and cookie.get("path") == path
+            )
+        ]
+
+    async def add_cookies(self, cookies):
+        for cookie in cookies:
+            self._cookies.append(dict(cookie))
+
+
 class _TimingPage:
     def __init__(self):
         self.callbacks = {}
@@ -142,7 +167,7 @@ async def test_run_slot_counts_only_explicit_unseen_with_matching_timings_200(mo
     page = _TimingPage()
 
     async def fake_create_browser_context(*, temp_profile, config):
-        return _AsyncClosable(), _AsyncClosable(), page, _AsyncClosable()
+        return _AsyncClosable(), _BrowserContext(), page, _AsyncClosable()
 
     async def fake_prewarm(_context, current_page, **_kwargs):
         return current_page, True
