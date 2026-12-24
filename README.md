@@ -91,8 +91,8 @@ writes only redacted phase metadata to `watchdog_state.json`.
 ## Cookie format
 
 `LITEFUPZL_COOKIES_JSON` contains one or more account Cookie values. Every
-format below is accepted, and the legacy `FUCKPZL_ONESHOT_COOKIES_JSON` alias
-behaves the same way.
+format below is accepted, and the legacy cookie environment alias behaves the
+same way.
 
 ### Bare `_t` value (recommended)
 

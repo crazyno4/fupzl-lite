@@ -155,6 +155,25 @@ def _reader(stream, events: queue.Queue[str | None]) -> None:
 def _terminate_process_group(process: subprocess.Popen, grace_seconds: float) -> bool:
     if process.poll() is not None:
         return False
+
+    if os.name == "nt":
+        # ``os.killpg`` is POSIX-only. The local test runner can execute this
+        # watchdog on Windows, where the child process itself is the tracked
+        # process and terminate/kill provide the corresponding fallback.
+        try:
+            process.terminate()
+        except ProcessLookupError:
+            return False
+        try:
+            process.wait(timeout=grace_seconds)
+        except subprocess.TimeoutExpired:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            process.wait(timeout=max(1.0, grace_seconds))
+        return True
+
     try:
         os.killpg(process.pid, signal.SIGTERM)
     except ProcessLookupError:
