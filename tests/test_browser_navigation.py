@@ -1,6 +1,59 @@
+import ast
+import json
 import re
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
+
+
+@pytest.fixture
+def navigation_javascript():
+    import playwright
+    from litefupzl.browser import navigation
+
+    tree = ast.parse(Path(navigation.__file__).read_text(encoding="utf-8"))
+    scripts = [
+        node.args[0].value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "evaluate"
+        and node.args
+        and isinstance(node.args[0], ast.Constant)
+        and isinstance(node.args[0].value, str)
+    ]
+    assert scripts
+    driver = Path(playwright.__file__).parent / "driver" / ("node.exe" if sys.platform == "win32" else "node")
+    return driver, scripts
+
+
+def test_navigation_evaluate_scripts_are_valid_javascript(navigation_javascript):
+    driver, scripts = navigation_javascript
+    result = subprocess.run(
+        [str(driver), "--check"],
+        input="\n".join(f"{{ const evaluate = ({script}); }}" for script in scripts),
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("visible_success", [False, True])
+def test_challenge_waiting_state_uses_visible_text(navigation_javascript, visible_success):
+    driver, scripts = navigation_javascript
+    script = next(script for script in scripts if "hasWaitingText:" in script)
+    message = "Verification successful. Waiting..."
+    body = {"innerText": message if visible_success else "Verify you are human", "textContent": message}
+    program = (
+        f"global.document = {{ body: {json.dumps(body)}, querySelectorAll: () => [], querySelector: () => null }};\n"
+        "global.window = {};\n"
+        f"console.log(JSON.stringify(({script})()));"
+    )
+    result = subprocess.run([str(driver)], input=program, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["hasWaitingText"] is visible_success
 
 
 def test_turnstile_checkbox_target_uses_left_control_not_wide_label_center():

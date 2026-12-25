@@ -294,6 +294,20 @@ async def test_final_cookie_refresh_emits_login_cookie_present_after_context_che
         ),
         pytest.param(
             SlotStatus.WARNING,
+            [WarningCode.TIMINGS_REJECTED.value],
+            2,
+            "runtime_error",
+            id="timings-rejection-fails-oneshot",
+        ),
+        pytest.param(
+            SlotStatus.WARNING,
+            [WarningCode.TOPIC_FETCH_FAILED.value],
+            2,
+            "runtime_error",
+            id="missing-topic-queue-fails-oneshot",
+        ),
+        pytest.param(
+            SlotStatus.WARNING,
             [WarningCode.NEW_TOPIC_TARGET_UNMET.value],
             0,
             "success",

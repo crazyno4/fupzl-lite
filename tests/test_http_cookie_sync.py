@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.cookiejar import Cookie, CookieJar
 from threading import Thread
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -141,6 +142,12 @@ class _BrowserCookieContext:
 
     async def add_cookies(self, cookies: list[dict]):
         for cookie in cookies:
+            cookie = dict(cookie)
+            if "url" in cookie:
+                assert "domain" not in cookie and "path" not in cookie
+                parsed = urlsplit(cookie.pop("url"))
+                cookie["domain"] = parsed.hostname
+                cookie.setdefault("path", parsed.path or "/")
             identity = (cookie.get("name"), cookie.get("domain"), cookie.get("path") or "/")
             self._cookies = [
                 existing
@@ -148,6 +155,61 @@ class _BrowserCookieContext:
                 if (existing.get("name"), existing.get("domain"), existing.get("path") or "/") != identity
             ]
             self._cookies.append(dict(cookie))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("http_change", ["unchanged", "replace", "delete"])
+async def test_http_sync_preserves_browser_session_and_challenge_cookies(http_change):
+    from litefupzl.discourse.http_bypass import create_authenticated_session
+    from litefupzl.oneshot.session import _run_http_with_cookie_sync
+
+    cookies = [
+        {"name": "_t", "value": "login", "domain": "linux.do", "path": "/"},
+        {"name": "_forum_session", "value": "browser-csrf-session", "domain": "linux.do", "path": "/"},
+        {"name": "cf_clearance", "value": "browser-challenge", "domain": ".linux.do", "path": "/"},
+    ]
+    context = _BrowserCookieContext(cookies)
+    session = create_authenticated_session(cookies)
+
+    def http_request(_cookies, _base_url, *, http_session):
+        assert http_session.cookies.get("_forum_session", domain="linux.do", path="/") == "browser-csrf-session"
+        if http_change == "replace":
+            http_session.cookies.set("_forum_session", "http-csrf-session", domain="linux.do", path="/")
+            http_session.cookies.set("cf_clearance", "http-challenge", domain=".linux.do", path="/")
+        elif http_change == "delete":
+            for cookie in list(http_session.cookies.jar):
+                if cookie.name in {"_forum_session", "cf_clearance"}:
+                    http_session.cookies.jar.clear(cookie.domain, cookie.path, cookie.name)
+
+    try:
+        await _run_http_with_cookie_sync(context, session, http_request, [], "https://linux.do")
+        remaining = await context.cookies()
+        actual = {cookie["name"]: cookie["value"] for cookie in remaining}
+    finally:
+        session.close()
+
+    assert actual == {cookie["name"]: cookie["value"] for cookie in cookies}
+    assert [cookie for cookie in remaining if cookie["name"] != "_t"] == cookies[1:]
+
+
+@pytest.mark.asyncio
+async def test_host_only_login_cookie_rotation_reaches_the_browser():
+    from litefupzl.discourse.http_bypass import create_authenticated_session
+    from litefupzl.oneshot.session import _run_http_with_cookie_sync
+
+    cookies = [{"name": "_t", "value": "initial", "domain": "linux.do", "path": "/"}]
+    context = _BrowserCookieContext(cookies)
+    session = create_authenticated_session(cookies)
+
+    def rotate_cookie(_cookies, _base_url, *, http_session):
+        cookie = next(cookie for cookie in http_session.cookies.jar if cookie.name == "_t")
+        cookie.value = "rotated"
+
+    try:
+        await _run_http_with_cookie_sync(context, session, rotate_cookie, [], "https://linux.do")
+        assert (await context.cookies())[0]["value"] == "rotated"
+    finally:
+        session.close()
 
 
 @pytest.mark.asyncio
@@ -302,12 +364,32 @@ def test_browser_cookie_session_preserves_host_scope_and_session_expiry():
         cookie = current_login_cookie(session)
         assert cookie is not None
         assert cookie["value"] == "synthetic"
-        assert cookie["url"] == "https://linux.do/"
+        assert cookie["domain"] == "linux.do"
+        assert cookie["path"] == "/"
+        assert "url" not in cookie
         stored = next(cookie for cookie in session.cookies.jar if cookie.name == "_t")
         assert stored.discard is True
         assert stored.expires is None
         assert stored.secure is True
         assert "HttpOnly" in stored._rest
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize("path", ["/", "/private", "/private/"])
+@pytest.mark.parametrize("domain", ["linux.do", ".linux.do"])
+def test_browser_cookie_export_preserves_host_scope_and_exact_path(domain, path):
+    from litefupzl.discourse.http_bypass import cookies_for_browser, create_authenticated_session
+
+    session = create_authenticated_session(
+        [{"name": "_t", "value": "synthetic", "domain": domain, "path": path, "secure": False}]
+    )
+    try:
+        cookie = cookies_for_browser(session)[0]
+        assert cookie["domain"] == domain
+        assert cookie["path"] == path
+        assert cookie["secure"] is False
+        assert "url" not in cookie
     finally:
         session.close()
 

@@ -533,6 +533,13 @@ successful quota.
 
 ## Cookie refresh behavior
 
+HTTP fallback requests synchronize durable `_t` rotations with the browser.
+The browser retains its `_forum_session` and `cf_clearance` so its page CSRF
+token and completed challenge remain associated with the active session.
+Runtime reports include timings response counts. A run with rejected timings
+and zero successful timings responses exits with `TIMINGS_REJECTED` and a
+nonzero exit code. The report also includes login proof and Cookie refresh results.
+
 Cookie refresh is enabled by default. Set `LITEFUPZL_COOKIE_REFRESH_ENABLED=false`
 locally or for scheduled runs, or set the manual `cookie_refresh_enabled` input
 to the string `false`, to disable write-back explicitly.

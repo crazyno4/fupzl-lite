@@ -164,11 +164,13 @@ def tally_run_result(run_result: RunResult) -> None:
         else:
             run_result.runtime_error_slots += 1
 
-    cookie_refresh_failed = any(
+    required_step_failed = any(
         WarningCode.COOKIE_REFRESH_FAILED.value in slot.warning_codes
+        or WarningCode.TIMINGS_REJECTED.value in slot.warning_codes
+        or (WarningCode.TOPIC_FETCH_FAILED.value in slot.warning_codes and not slot.read_ok)
         for slot in run_result.slot_results
     )
-    if cookie_refresh_failed:
+    if required_step_failed:
         run_result.final_status = "runtime_error"
     elif run_result.success_slots > 0 or run_result.warning_slots > 0:
         run_result.final_status = "success"

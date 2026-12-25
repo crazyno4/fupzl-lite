@@ -19,6 +19,7 @@ class SlotStatus(StrEnum):
 class WarningCode(StrEnum):
     CF_BLOCKED = "CF_BLOCKED"
     READ_FAILED = "READ_FAILED"
+    TIMINGS_REJECTED = "TIMINGS_REJECTED"
     USER_INFO_UNAVAILABLE = "USER_INFO_UNAVAILABLE"
     TOPIC_FETCH_FAILED = "TOPIC_FETCH_FAILED"
     NEW_TOPIC_POOL_EXHAUSTED = "NEW_TOPIC_POOL_EXHAUSTED"
@@ -85,6 +86,9 @@ class SlotResult:
     browser_user_agent_windows_like: bool = False
     read_ok: bool = False
     read_same_context_ok: bool = False
+    timings_response_count: int = 0
+    timings_success_count: int = 0
+    timings_rejection_count: int = 0
     mutual_like_enabled: bool = False
     mutual_like_target_count: int = 0
     mutual_like_liked_count: int = 0

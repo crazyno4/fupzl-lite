@@ -20,9 +20,18 @@ from playwright.async_api import async_playwright
 from litefupzl.actions.mutual_like import MutualLikeResult, run_mutual_like_pass
 from litefupzl.actions.read import human_like_scroll
 from litefupzl.browser.fingerprint import build_context_options
-from litefupzl.browser.navigation import handle_cf_challenge, is_cf_challenge, prime_cf_challenge, random_delay, safe_goto, safe_reload
+from litefupzl.browser.navigation import (
+    fetch_json_via_browser,
+    handle_cf_challenge,
+    is_cf_challenge,
+    prime_cf_challenge,
+    random_delay,
+    safe_goto,
+    safe_reload,
+)
 from litefupzl.discourse import selectors
 from litefupzl.discourse.http_bypass import (
+    _extract_topics,
     cookies_for_browser,
     create_authenticated_session,
     extract_current_username_via_http,
@@ -279,6 +288,8 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
     temp_profile = Path(tempfile.mkdtemp(prefix=f"litefupzl-{slot.slot_alias}-"))
     pw = context = main_page = json_page = None
     http_session = None
+    timings_tracker = None
+    drain_timings_observations = None
     slot_start = time.monotonic()
     duration_seconds = slot.duration_minutes * 60
     deadline = slot_start + duration_seconds
@@ -301,7 +312,7 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
             slot_alias=slot.slot_alias,
         )
         timings_tracker = TopicTimingsTracker()
-        attach_topics_timing_observer(
+        drain_timings_observations = attach_topics_timing_observer(
             main_page,
             recorder,
             slot.slot_alias,
@@ -522,6 +533,7 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
                 user_agent=browser_user_agent,
                 browser_context=context,
                 http_session=http_session,
+                json_page=json_page,
             )
         except Exception:
             topic_list = []
@@ -575,16 +587,16 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
                         result.new_topic_target - result.new_topics_confirmed,
                     )
                     initial_pages, max_pages = _topic_prefetch_page_range(config)
-                    refill = await _run_http_with_cookie_sync(
-                        context,
-                        http_session,
-                        get_latest_topics_pages_via_http,
+                    refill = await _build_topic_queue(
                         slot_cookies,
-                        _BASE_URL,
+                        config,
                         pages=initial_pages if remaining_target else 1,
                         max_pages=max_pages if remaining_target else 1,
                         minimum_unseen_topics=remaining_target,
                         user_agent=browser_user_agent,
+                        browser_context=context,
+                        http_session=http_session,
+                        json_page=json_page,
                     )
                     refill.sort(key=lambda topic: not _is_countable_new_topic(topic))
                     _append_unique_topics(topic_list, refill)
@@ -775,6 +787,22 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
             recorder.emit(slot.slot_alias, "slot", "failed", level="error", code="RUNTIME_ERROR")
         return _finish_result(result)
     finally:
+        if drain_timings_observations is not None:
+            await drain_timings_observations()
+        if timings_tracker is not None:
+            result.timings_response_count = timings_tracker.response_count
+            result.timings_success_count = timings_tracker.success_count
+            result.timings_rejection_count = timings_tracker.rejection_count
+            if timings_tracker.rejection_count > 0 and timings_tracker.success_count == 0:
+                result.read_ok = False
+                result.read_same_context_ok = False
+                result.warning_codes.append(WarningCode.TIMINGS_REJECTED.value)
+                if result.status == SlotStatus.SUCCESS:
+                    result.status = SlotStatus.WARNING
+                recorder.emit(
+                    slot.slot_alias, "topics-timings", "failed", level="error",
+                    code=WarningCode.TIMINGS_REJECTED.value,
+                )
         if context is not None and result.login_ok:
             await _finalize_cookie_refresh(context, slot, config, result, recorder)
         if http_session is not None:
@@ -965,11 +993,17 @@ async def _prewarm_and_replace_login_page(
     if recorder is not None and slot_alias is not None:
         recorder.emit(slot_alias, "login-prewarm", "started")
     try:
-        prewarm_ready = await prime_cf_challenge(
-            prewarm_page,
-            _BASE_URL,
-            timeout_seconds=60,
+        prewarm_ready = await asyncio.wait_for(
+            prime_cf_challenge(prewarm_page, _BASE_URL, timeout_seconds=60),
+            timeout=120,
         )
+    except TimeoutError:
+        prewarm_ready = False
+        if recorder is not None and slot_alias is not None:
+            recorder.emit(
+                slot_alias, "login-prewarm", "warning", level="warning",
+                code="CF_PREWARM_TIMEOUT",
+            )
     finally:
         if recorder is not None and slot_alias is not None:
             recorder.emit(slot_alias, "login-prewarm", "finished")
@@ -2239,7 +2273,7 @@ def _is_linux_do_cookie(cookie: dict) -> bool:
 
 def _cookie_jar_identity(cookie: dict) -> tuple[str, str, bool, str] | None:
     name = cookie.get("name")
-    domain = str(cookie.get("domain") or "")
+    domain = str(cookie.get("domain") or urlsplit(cookie.get("url") or "").hostname or "")
     if not name or not domain:
         return None
     return (
@@ -2262,23 +2296,23 @@ async def _sync_http_cookies_to_browser(
     http_session,
     browser_baseline: list[dict] | None = None,
 ) -> None:
-    """Merge HTTP rotations without overwriting cookies the browser changed meanwhile."""
+    """Merge durable login rotations while preserving the browser's CSRF session."""
     existing = await context.cookies()
     baseline = browser_baseline if browser_baseline is not None else existing
     baseline_by_id = {
         identity: cookie
         for cookie in baseline
-        if _is_linux_do_cookie(cookie) and (identity := _cookie_jar_identity(cookie))
+        if cookie.get("name") == "_t" and _is_linux_do_cookie(cookie) and (identity := _cookie_jar_identity(cookie))
     }
     browser_by_id = {
         identity: cookie
         for cookie in existing
-        if _is_linux_do_cookie(cookie) and (identity := _cookie_jar_identity(cookie))
+        if cookie.get("name") == "_t" and _is_linux_do_cookie(cookie) and (identity := _cookie_jar_identity(cookie))
     }
     merged_by_id = {
         identity: cookie
         for cookie in cookies_for_browser(http_session)
-        if (identity := _cookie_jar_identity(cookie))
+        if cookie.get("name") == "_t" and (identity := _cookie_jar_identity(cookie))
     }
     changed_by_browser = {
         identity
@@ -2296,27 +2330,22 @@ async def _sync_http_cookies_to_browser(
             merged_by_id.pop(identity, None)
 
     for identity, cookie in baseline_by_id.items():
-        if identity[0] == "_t" and identity not in changed_by_browser and identity not in merged_by_id:
+        if identity not in changed_by_browser and identity not in merged_by_id:
             merged_by_id[identity] = cookie
 
-    to_clear = {
-        identity: cookie
-        for cookie in existing
-        if _is_linux_do_cookie(cookie) and (identity := _cookie_jar_identity(cookie))
-    }
-    for identity, cookie in to_clear.items():
-        if identity in merged_by_id or identity in {
-            *baseline_by_id.keys(),
-            *(_cookie_jar_identity(item) for item in cookies_for_browser(http_session)),
-        }:
-            await context.clear_cookies(
-                name=identity[0],
-                domain=str(cookie["domain"]),
-                path=identity[3],
-            )
-
-    if merged_by_id:
-        await context.add_cookies(list(merged_by_id.values()))
+    # The page's cached CSRF token belongs to its browser-issued _forum_session.
+    # HTTP helpers may issue a separate session or challenge cookie. Import only
+    # durable _t rotations, and update them without briefly clearing live cookies.
+    updates = [
+        cookie
+        for identity, cookie in merged_by_id.items()
+        if (
+            identity not in browser_by_id
+            or _cookie_jar_state(cookie) != _cookie_jar_state(browser_by_id[identity])
+        )
+    ]
+    if updates:
+        await context.add_cookies(updates)
 
 
 async def _run_http_with_cookie_sync(
@@ -2361,29 +2390,54 @@ async def _build_topic_queue(
     user_agent: str | None = None,
     browser_context=None,
     http_session=None,
+    json_page=None,
+    pages: int | None = None,
+    max_pages: int | None = None,
+    minimum_unseen_topics: int | None = None,
 ) -> list[Topic]:
     """Build a read-only topic queue from latest unread/unseen topics."""
-    initial_pages, max_pages = _topic_prefetch_page_range(config)
+    initial_pages, configured_max_pages = _topic_prefetch_page_range(config)
     args = (
         slot_cookies,
         _BASE_URL,
     )
     kwargs = {
-        "pages": initial_pages,
-        "max_pages": max_pages,
-        "minimum_unseen_topics": _new_topic_target(config),
+        "pages": pages if pages is not None else initial_pages,
+        "max_pages": max_pages if max_pages is not None else configured_max_pages,
+        "minimum_unseen_topics": (
+            minimum_unseen_topics if minimum_unseen_topics is not None else _new_topic_target(config)
+        ),
         "user_agent": user_agent,
     }
-    if browser_context is not None and http_session is not None:
-        topics = await _run_http_with_cookie_sync(
-            browser_context,
-            http_session,
-            get_latest_topics_pages_via_http,
-            *args,
-            **kwargs,
-        )
-    else:
-        topics = await asyncio.to_thread(get_latest_topics_pages_via_http, *args, **kwargs)
+    try:
+        if browser_context is not None and http_session is not None:
+            topics = await _run_http_with_cookie_sync(
+                browser_context,
+                http_session,
+                get_latest_topics_pages_via_http,
+                *args,
+                **kwargs,
+            )
+        else:
+            topics = await asyncio.to_thread(get_latest_topics_pages_via_http, *args, **kwargs)
+    except Exception:
+        if json_page is None:
+            raise
+        topics = []
+        for page in range(max(kwargs["pages"], kwargs["max_pages"])):
+            url = f"{_BASE_URL}/latest.json" if page == 0 else f"{_BASE_URL}/latest.json?page={page}"
+            try:
+                data = await fetch_json_via_browser(json_page, url)
+            except Exception:
+                if page == 0:
+                    raise
+                break
+            if not data.get("topic_list", {}).get("topics"):
+                break
+            _append_unique_topics(topics, _extract_topics(data, _BASE_URL, unread_only=True))
+            unseen_count = sum(1 for topic in topics if _is_countable_new_topic(topic))
+            if page + 1 >= kwargs["pages"] and unseen_count >= kwargs["minimum_unseen_topics"]:
+                break
     topics.sort(key=lambda topic: not _is_countable_new_topic(topic))
     return topics
 

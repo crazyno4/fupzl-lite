@@ -206,3 +206,59 @@ def test_topic_prefetch_page_range_keeps_duration_depth_within_configured_bounds
     assert _topic_prefetch_page_range(
         SimpleNamespace(duration_minutes=120, topic_prefetch_pages=7, topic_prefetch_max_pages=10)
     ) == (10, 10)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refill", [False, True])
+async def test_topic_queue_uses_same_browser_json_fallback_after_http_failure(monkeypatch, refill):
+    from litefupzl.oneshot import session
+
+    json_page = object()
+    observed_urls = []
+    payloads = [
+        _latest_payload(_topic(100, unread_posts=1)),
+        _latest_payload(_topic(100, unread_posts=2, unseen=True), _topic(101, unseen=True)),
+    ]
+
+    def blocked_http(*args, **kwargs):
+        raise RuntimeError("HTTP 403")
+
+    async def browser_fetch(page, url):
+        assert page is json_page
+        observed_urls.append(url)
+        return payloads[len(observed_urls) - 1]
+
+    monkeypatch.setattr(session, "get_latest_topics_pages_via_http", blocked_http)
+    monkeypatch.setattr(session, "fetch_json_via_browser", browser_fetch)
+    config = SimpleNamespace(duration_minutes=1, topic_prefetch_pages=2, topic_prefetch_max_pages=3, new_topic_target_per_run=2)
+    overrides = {"pages": 1, "max_pages": 1, "minimum_unseen_topics": 0} if refill else {}
+
+    topics = await session._build_topic_queue([], config, json_page=json_page, **overrides)
+
+    assert observed_urls[0] == "https://linux.do/latest.json"
+    if refill:
+        assert len(observed_urls) == 1
+        assert [topic.id for topic in topics] == [100]
+    else:
+        assert observed_urls[1] == "https://linux.do/latest.json?page=1"
+        assert [topic.id for topic in topics] == [100, 101]
+        assert topics[0].unseen is True
+        assert topics[0].unread_posts == 2
+
+
+@pytest.mark.asyncio
+async def test_browser_topic_fallback_propagates_the_first_page_failure(monkeypatch):
+    from litefupzl.oneshot import session
+
+    def blocked_http(*args, **kwargs):
+        raise RuntimeError("HTTP 403")
+
+    async def blocked_browser(*args, **kwargs):
+        raise RuntimeError("browser challenge failed")
+
+    monkeypatch.setattr(session, "get_latest_topics_pages_via_http", blocked_http)
+    monkeypatch.setattr(session, "fetch_json_via_browser", blocked_browser)
+    config = SimpleNamespace(duration_minutes=1)
+
+    with pytest.raises(RuntimeError, match="browser challenge failed"):
+        await session._build_topic_queue([], config, json_page=object())

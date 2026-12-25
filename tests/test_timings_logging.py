@@ -44,6 +44,60 @@ async def test_topic_timings_tracker_requires_matching_http_200():
     tracker.observe_response(_Response(200, "topic_id=42&topic_time=1000&timings%5B1%5D=1000"))
 
     assert await tracker.wait_for_confirmation(42, timeout_seconds=0) is True
+    assert tracker.response_count == 3
+    assert tracker.success_count == 2
+    assert tracker.rejection_count == 0
+
+
+@pytest.mark.asyncio
+async def test_timings_failure_diagnostics_classify_csrf_without_exposing_content():
+    from types import SimpleNamespace
+
+    from litefupzl.oneshot.logging import PublicRecorder
+    from litefupzl.oneshot.timings import TopicTimingsTracker, attach_topics_timing_observer
+
+    callbacks = {}
+    page = SimpleNamespace(on=lambda event, callback: callbacks.update({event: callback}))
+    recorder = PublicRecorder("output/test-timings")
+    tracker = TopicTimingsTracker()
+    drain = attach_topics_timing_observer(page, recorder, "slot-001", "camoufox", tracker=tracker)
+
+    class Response(_Response):
+        async def all_headers(self):
+            return {"content-type": "text/plain", "set-cookie": "_forum_session=synthetic-private"}
+
+        async def text(self):
+            return "BAD CSRF TOKEN synthetic-private"
+
+    async def request_headers():
+        return {"X-CSRF-Token": "synthetic-csrf", "Cookie": "_t=synthetic-cookie"}
+
+    response = Response(403, "topic_id=42")
+    response.request.all_headers = request_headers
+    callbacks["response"](response)
+    callbacks["response"](response)
+    await drain()
+
+    details = [event for event in recorder.timeline if event.step == "topics-timings-failure"]
+    assert len(details) == 1
+    assert details[0].code == "CSRF_REJECTED_CSRF_HEADER_PRESENT"
+    assert tracker.response_count == tracker.rejection_count == 2
+    assert tracker.success_count == 0
+    assert "synthetic" not in repr(recorder.timeline)
+
+
+@pytest.mark.parametrize(
+    ("headers", "body", "expected"),
+    [
+        ({"cf-mitigated": "challenge"}, "redacted", "CF_CHALLENGE"),
+        ({}, "You need to be logged in", "LOGIN_REQUIRED"),
+        ({}, '{"error_type":"invalid_access"}', "REQUEST_REJECTED"),
+    ],
+)
+def test_timings_rejection_reasons_use_fixed_codes(headers, body, expected):
+    from litefupzl.oneshot.timings import _timings_failure_reason
+
+    assert _timings_failure_reason(headers, body) == expected
 
 
 def test_artifact_only_events_are_not_printed_to_public_log(capsys):

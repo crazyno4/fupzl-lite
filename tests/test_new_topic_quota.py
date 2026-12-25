@@ -161,7 +161,8 @@ def test_delayed_timings_confirmation_is_reconciled_once():
 
 
 @pytest.mark.asyncio
-async def test_run_slot_counts_only_explicit_unseen_with_matching_timings_200(monkeypatch):
+@pytest.mark.parametrize("timings_status", [200, 403])
+async def test_run_slot_counts_only_explicit_unseen_with_matching_timings_200(monkeypatch, timings_status):
     from litefupzl.oneshot import session
 
     page = _TimingPage()
@@ -175,7 +176,9 @@ async def test_run_slot_counts_only_explicit_unseen_with_matching_timings_200(mo
     async def fake_safe_goto(_page, url, *args, **kwargs):
         topic_id = int(url.rsplit("/", 1)[-1])
         if topic_id != 2:
-            page.callbacks["response"](_Response(topic_id))
+            response = _Response(topic_id)
+            response.status = timings_status
+            page.callbacks["response"](response)
 
     async def fake_read_topic_to_bottom(*args, **kwargs):
         return True, None
@@ -212,6 +215,7 @@ async def test_run_slot_counts_only_explicit_unseen_with_matching_timings_200(mo
     monkeypatch.setattr(session, "random_delay", lambda *args, **kwargs: asyncio.sleep(0))
     monkeypatch.setattr(session, "_read_topic_to_bottom", fake_read_topic_to_bottom)
     monkeypatch.setattr(session, "get_latest_topics_pages_via_http", lambda *args, **kwargs: [])
+    monkeypatch.setattr(session, "_ONESHOT_TOPIC_TIMINGS_CONFIRM_TIMEOUT_SECONDS", 0)
 
     config = SimpleNamespace(
         browser_name="chromium",
@@ -227,8 +231,20 @@ async def test_run_slot_counts_only_explicit_unseen_with_matching_timings_200(mo
 
     result = await session.run_slot_session(slot, config, recorder)
 
-    assert result.status is SlotStatus.SUCCESS
+    assert result.timings_response_count == 2
     assert result.new_topic_target == 1
+    if timings_status == 403:
+        assert result.status is SlotStatus.WARNING
+        assert result.login_ok is True
+        assert result.read_ok is False
+        assert result.read_same_context_ok is False
+        assert result.new_topics_confirmed == 0
+        assert result.timings_rejection_count == 2
+        assert result.timings_success_count == 0
+        assert WarningCode.TIMINGS_REJECTED.value in result.warning_codes
+        return
+
+    assert result.status is SlotStatus.SUCCESS
     assert result.new_topics_confirmed == 1
     assert result.new_topic_target_met is True
     assert WarningCode.NEW_TOPIC_TARGET_UNMET.value not in result.warning_codes

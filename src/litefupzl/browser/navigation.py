@@ -183,10 +183,7 @@ async def classify_cf_challenge(page) -> dict:
                   }
                 }
 
-                const text = [
-                  document.body?.innerText || "",
-                  document.body?.textContent || "",
-                ].join("\n").trim();
+                const text = (document.body?.innerText || "").trim();
                 const cType = window._cf_chl_opt && window._cf_chl_opt.cType || "";
                 return {
                   cType,

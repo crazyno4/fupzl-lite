@@ -210,6 +210,9 @@ def test_build_report_drops_malicious_and_identity_fields(tmp_path):
                     "same_context_login_proof_ok": True,
                     "read_ok": True,
                     "read_same_context_ok": True,
+                    "timings_response_count": 10,
+                    "timings_success_count": 0,
+                    "timings_rejection_count": 10,
                     "security_current_device_ok": True,
                     "cookie_refresh_ok": False,
                     "new_topic_target": 3,
@@ -269,6 +272,7 @@ def test_build_report_drops_malicious_and_identity_fields(tmp_path):
     assert built["slots"][0]["cookie_refresh_state"] == "unchanged"
     assert built["slots"][0]["warning_count"] == 2
     assert built["slots"][0]["device_proof_ok"] is True
+    assert built["slots"][0]["timings"] == {"responses": 10, "successful": 0, "rejected": 10}
     assert built["slots"][0]["status"] == "unknown"
     assert built["summary"]["final_status"] == "unknown"
     assert built["watchdog"]["phase"] == "unknown"

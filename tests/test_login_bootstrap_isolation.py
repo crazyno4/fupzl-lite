@@ -10,7 +10,8 @@ class Recorder:
 
 
 @pytest.mark.asyncio
-async def test_cf_prewarm_page_is_closed_before_fresh_login_page(monkeypatch):
+@pytest.mark.parametrize("prewarm_timeout", [False, True])
+async def test_cf_prewarm_page_is_closed_before_fresh_login_page(monkeypatch, prewarm_timeout):
     from litefupzl.oneshot import session
 
     class Page:
@@ -42,6 +43,13 @@ async def test_cf_prewarm_page_is_closed_before_fresh_login_page(monkeypatch):
 
     monkeypatch.setattr(session, "prime_cf_challenge", fake_prime)
     monkeypatch.setattr(session, "_attach_session_current_observer", lambda _page: None)
+    if prewarm_timeout:
+        async def timed_out(coroutine, *, timeout):
+            assert timeout == 120
+            coroutine.close()
+            raise TimeoutError
+
+        monkeypatch.setattr(session.asyncio, "wait_for", timed_out)
 
     returned_page, ready = await session._prewarm_and_replace_login_page(
         context,
@@ -50,14 +58,18 @@ async def test_cf_prewarm_page_is_closed_before_fresh_login_page(monkeypatch):
         slot_alias="slot-001",
     )
 
-    assert ready is True
+    assert ready is not prewarm_timeout
     assert prewarm_page.closed is True
     assert returned_page is login_page
     assert context.new_page_calls == 1
-    assert [(step, status) for _, step, status, _ in recorder.events] == [
+    expected_events = [
         ("login-prewarm", "started"),
         ("login-prewarm", "finished"),
     ]
+    if prewarm_timeout:
+        expected_events.insert(1, ("login-prewarm", "warning"))
+        assert recorder.events[1][3]["code"] == "CF_PREWARM_TIMEOUT"
+    assert [(step, status) for _, step, status, _ in recorder.events] == expected_events
 
 
 @pytest.mark.asyncio

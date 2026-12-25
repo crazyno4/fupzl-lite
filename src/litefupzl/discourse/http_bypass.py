@@ -358,6 +358,7 @@ def cookies_for_browser(session: requests.Session) -> list[dict]:
         item = {
             "name": cookie.name,
             "value": cookie.value,
+            "domain": ("." if cookie.domain_specified else "") + cookie.domain.lstrip("."),
             "path": cookie.path,
             "secure": cookie.secure,
             "httpOnly": any(
@@ -365,10 +366,6 @@ def cookies_for_browser(session: requests.Session) -> list[dict]:
                 for key in cookie._rest
             ),
         }
-        if cookie.domain_specified:
-            item["domain"] = cookie.domain
-        else:
-            item["url"] = f"https://{cookie.domain.lstrip('.')}{cookie.path}"
         if cookie.expires is not None:
             item["expires"] = cookie.expires
         same_site = next(

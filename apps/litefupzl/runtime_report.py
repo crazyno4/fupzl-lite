@@ -61,7 +61,7 @@ COOKIE_REFRESH_CODES = set(
 )
 MAX_LOGIN_OBSERVATIONS = 16
 WARNING_CODES = set(
-    "CF_BLOCKED READ_FAILED USER_INFO_UNAVAILABLE TOPIC_FETCH_FAILED "
+    "CF_BLOCKED READ_FAILED TIMINGS_REJECTED USER_INFO_UNAVAILABLE TOPIC_FETCH_FAILED "
     "NEW_TOPIC_POOL_EXHAUSTED NEW_TOPIC_TARGET_UNMET COOKIE_REFRESH_FAILED "
     "LOGIN_DEVICE_PROOF_INCONCLUSIVE MUTUAL_LIKE_WARNING MUTUAL_LIKE_RATE_LIMITED "
     "BROWSER_DRIVER_CRASH BROWSER_DRIVER_HANG COOKIE_STATE_UNCERTAIN RUNTIME_WARNING".split()
@@ -229,6 +229,11 @@ def _safe_slot(raw: Mapping[str, Any], timeline: Mapping[str, Any]) -> dict[str,
         "status": _choice(raw.get("status"), SLOT_STATUSES),
         "login_ok": _boolean(raw.get("login_ok")) or False,
         "read_ok": _boolean(raw.get("read_ok")) or False,
+        "timings": {
+            "responses": _integer(raw.get("timings_response_count"), 0, 100_000) or 0,
+            "successful": _integer(raw.get("timings_success_count"), 0, 100_000) or 0,
+            "rejected": _integer(raw.get("timings_rejection_count"), 0, 100_000) or 0,
+        },
         "device_proof_ok": _boolean(raw.get("security_current_device_ok")) or False,
         "topics": {
             "target": _integer(raw.get("new_topic_target"), 0, 10_000) or 0,
@@ -401,6 +406,10 @@ def render_markdown(report: Mapping[str, Any]) -> str:
         lines.append(
             f"  - Durable login cookie is `{slot['durable_cookie_state']}` "
             f"with refresh result `{slot['cookie_refresh_code']}`"
+        )
+        lines.append(
+            f"  - Timings responses total `{slot['timings']['responses']}`, "
+            f"successful `{slot['timings']['successful']}`, rejected `{slot['timings']['rejected']}`"
         )
         if slot["login_observations"]:
             observations = ", ".join(
