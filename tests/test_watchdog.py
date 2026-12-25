@@ -14,6 +14,37 @@ def _command(*lines: str, sleep_seconds: float = 0.0, exit_code: int = 0) -> lis
     return [sys.executable, "-c", ";".join(source)]
 
 
+def test_watchdog_terminates_descendants_on_timeout(tmp_path, monkeypatch):
+    from apps.litefupzl.watchdog import run_watchdog
+
+    marker = tmp_path / "orphan-process-ran.txt"
+    child = [
+        sys.executable,
+        "-c",
+        "import pathlib,sys,time; time.sleep(0.5); pathlib.Path(sys.argv[1]).write_text('alive')",
+        str(marker),
+    ]
+    parent = [
+        sys.executable,
+        "-c",
+        f"import subprocess,time; subprocess.Popen({child!r}); print('child-started', flush=True); time.sleep(30)",
+    ]
+
+    result = run_watchdog(
+        command=parent,
+        output_dir=tmp_path,
+        startup_seconds=0.15,
+        pre_login_seconds=2,
+        termination_grace_seconds=0.2,
+        poll_seconds=0.01,
+    )
+
+    time.sleep(0.7)
+
+    assert result == 124
+    assert marker.exists() is False
+
+
 def test_watchdog_returns_child_exit_and_records_synced_phase(tmp_path, monkeypatch):
     from apps.litefupzl.watchdog import run_watchdog
 

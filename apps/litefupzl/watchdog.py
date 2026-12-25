@@ -157,13 +157,18 @@ def _terminate_process_group(process: subprocess.Popen, grace_seconds: float) ->
         return False
 
     if os.name == "nt":
-        # ``os.killpg`` is POSIX-only. The local test runner can execute this
-        # watchdog on Windows, where the child process itself is the tracked
-        # process and terminate/kill provide the corresponding fallback.
+        # Windows children can leave browser descendants alive after the
+        # parent is terminated. Ask taskkill to end the complete process tree.
         try:
-            process.terminate()
-        except ProcessLookupError:
-            return False
+            subprocess.run(
+                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=max(1.0, grace_seconds),
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
         try:
             process.wait(timeout=grace_seconds)
         except subprocess.TimeoutExpired:

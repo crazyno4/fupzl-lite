@@ -30,7 +30,12 @@ def test_dispatch_targets_current_fork_ref_and_repository_cookie_policy():
     assert request.full_url == "https://api.github.com/repos/someone/my-fork/actions/workflows/oneshot.yml/dispatches"
     assert request.method == "POST"
     assert json.loads(request.data) == {
-        "ref": "custom-default", "inputs": {"cookie_refresh_enabled": "configured"}
+        "ref": "custom-default",
+        "inputs": {
+            "browser_backend": "auto",
+            "runner_os": "configured",
+            "cookie_refresh_enabled": "configured",
+        },
     }
     assert request.get_header("Authorization") == "Bearer fake-pat"
     assert timeout == 30

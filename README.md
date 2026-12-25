@@ -22,8 +22,8 @@ write action is the bounded mutual-like pass described below.
 - A lightweight scheduler dispatches the actual oneshot using the existing PAT.
 - Timestamped runtime report Releases retain the latest 15 generated report/tag pairs.
 - Dispatched scheduled runs preserve the repository cookie-refresh switch.
-- Camoufox `0.5.5`, Playwright `1.60.0`, the Camoufox browser asset, its
-  SHA-256 digest, and the scheduled Ubuntu 24.04 runner are pinned.
+- Playwright `1.60.0`, the platform-specific dependency locks, and the default
+  Windows 2025 runner are pinned.
 - A Playwright browser-driver crash is classified separately from an invalid
   cookie and retried once only before credential injection begins. Later crashes
   stop the slot because the server may already have consumed or rotated `_t`.
@@ -33,6 +33,17 @@ write action is the bounded mutual-like pass described below.
 - Artifact upload is disabled by default and must be enabled per manual run.
 
 ## Local use
+
+The oneshot workflow defaults to `windows-2025` with system Google Chrome and
+a temporary persistent browser profile. It uses the runner's direct connection.
+Set the `LITEFUPZL_RUNNER_OS` repository Variable or the manual `runner_os` input
+to select another runner. Linux runners retain the WARP setup. The
+`browser_backend` input defaults to `auto`, which chooses Chrome on Windows and
+Camoufox on Linux even when a repository browser Variable is set. Select
+`configured` manually to apply the repository's browser Variables or Secrets.
+
+Challenge completion waits for automatic browser navigation before recovery.
+All browser-issued Cookies remain in the live context during that wait.
 
 ```powershell
 python -m pip install -e ".[test]"
@@ -341,11 +352,11 @@ Supported values:
 - `firefox`
 - `camoufox`
 - `patchright-chromium`
+- `chrome`
 
-Default in Actions: `camoufox`. This keeps the browser fingerprint and the
-Firefox-family HTTP fallback aligned and is the recommended backend for current
-Cloudflare challenges. Remove an older `LITEFUPZL_BROWSER=chromium` Variable or
-Secret if you want to use the new default.
+Default in Actions: `auto`. It selects system Google Chrome on the default
+Windows 2025 runner and Camoufox on Linux. Use the manual `browser_backend`
+input `configured` to apply the repository browser Variable or Secret.
 
 #### `LITEFUPZL_PROXY_SERVER`
 

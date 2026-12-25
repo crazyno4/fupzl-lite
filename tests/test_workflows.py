@@ -114,7 +114,7 @@ def test_oneshot_workflow_removed_write_action_env_and_supports_refresh_dual_sta
     assert "secrets.FUCKPZL_ONESHOT_COOKIE_REFRESH_ENABLED" in refresh_expr
     assert "|| 'true'" in refresh_expr
     assert "inputs.cookie_refresh_enabled == 'true' && 'true' || 'false'" not in refresh_expr
-    assert "|| 'camoufox'" in env["LITEFUPZL_BROWSER"]
+    assert "|| ''" in env["LITEFUPZL_BROWSER"]
 
 
 def test_oneshot_manual_cookie_refresh_string_false_precedes_repository_config():
@@ -279,21 +279,48 @@ def test_driver_matrix_is_unauthenticated_and_covers_runner_browser_controls():
 def test_manual_oneshot_supports_browser_and_runner_matrix_overrides():
     workflow = load_workflow("oneshot.yml")
     inputs = workflow[True]["workflow_dispatch"]["inputs"]
-    assert inputs["browser_backend"]["options"] == ["configured", "camoufox", "firefox", "patchright-chromium"]
-    assert inputs["runner_os"]["options"] == ["ubuntu-latest", "ubuntu-24.04", "ubuntu-22.04"]
-    assert inputs["runner_os"]["default"] == "ubuntu-24.04"
+    assert inputs["browser_backend"]["options"] == ["auto", "configured", "camoufox", "firefox", "patchright-chromium", "chrome"]
+    assert inputs["browser_backend"]["default"] == "auto"
+    assert inputs["runner_os"]["options"] == ["configured", "windows-2025", "ubuntu-latest", "ubuntu-24.04", "ubuntu-22.04"]
+    assert inputs["runner_os"]["default"] == "configured"
     job = workflow["jobs"]["oneshot"]
     assert "inputs.runner_os" in job["runs-on"]
-    assert "'ubuntu-24.04'" in job["runs-on"]
+    assert "vars.LITEFUPZL_RUNNER_OS" in job["runs-on"]
+    assert "'windows-2025'" in job["runs-on"]
     assert "inputs.browser_backend" in job["env"]["LITEFUPZL_BROWSER"]
 
 
-def test_scheduled_and_probe_jobs_pin_ubuntu_24_04():
+def test_oneshot_defaults_to_windows_and_probe_retains_ubuntu():
     oneshot = load_workflow("oneshot.yml")
     probes = load_workflow("probes.yml")
 
-    assert "'ubuntu-24.04'" in oneshot["jobs"]["oneshot"]["runs-on"]
+    job = oneshot["jobs"]["oneshot"]
+    assert "'windows-2025'" in job["runs-on"]
+    install = _step(oneshot, "oneshot", "Install dependencies")["run"]
+    assert '"$LITEFUPZL_BROWSER" = "auto"' in install
+    assert "LITEFUPZL_BROWSER=chrome" in install
+    assert "LITEFUPZL_BROWSER=camoufox" in install
+    assert "inputs.browser_backend == 'auto' && 'auto'" in job["env"]["LITEFUPZL_BROWSER"]
     assert probes["jobs"]["probe"]["runs-on"] == "ubuntu-24.04"
+
+
+def test_windows_oneshot_uses_pinned_dependencies_and_direct_browser_connection():
+    workflow = load_workflow("oneshot.yml")
+    job = workflow["jobs"]["oneshot"]
+
+    assert job["defaults"]["run"]["shell"] == "bash"
+    for name in ("Install official Cloudflare WARP", "Connect WARP", "Start local HTTP proxy over WARP"):
+        assert _step(workflow, "oneshot", name)["if"] == "runner.os == 'Linux'"
+    install = _step(workflow, "oneshot", "Install dependencies")["run"]
+    assert "python -m pip install --require-hashes --only-binary=:all: -r requirements-windows.lock" in install
+    run = _step(workflow, "oneshot", "Run oneshot")["run"]
+    assert 'if [ "$RUNNER_OS" = "Windows" ]; then' in run
+    assert "unset LITEFUPZL_PROXY_SERVER FUCKPZL_ONESHOT_PROXY_SERVER" in run
+
+    lock = (ROOT / "requirements-windows.lock").read_text(encoding="utf-8")
+    assert "tzdata==2026.6" in lock
+    assert "--hash=sha256:" in lock
+    assert ">=" not in lock
 
 
 def test_oneshot_runs_through_hard_watchdog():

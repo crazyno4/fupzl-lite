@@ -18,6 +18,7 @@ from litefupzl.exceptions import SessionFatalError
 TURNSTILE_INITIAL_WAIT_SECONDS = 5.0
 TURNSTILE_POST_CLICK_WAIT_SECONDS = 8.0
 TURNSTILE_COOLDOWN_WAIT_SECONDS = 10.0
+TURNSTILE_CLEARANCE_WAIT_SECONDS = 15.0
 
 
 async def safe_goto(page, url: str, **kwargs) -> None:
@@ -312,6 +313,11 @@ async def handle_cf_challenge(page, timeout_seconds: int = 120) -> None:
         clear_observations = 0
 
         if state["kind"] == "clearance_pending":
+            if clearance_resume_attempts == 0:
+                if await _wait_for_challenge_exit(page, timeout_seconds=TURNSTILE_CLEARANCE_WAIT_SECONDS):
+                    logger.info("Cloudflare challenge completed automatic navigation")
+                    return
+                elapsed += TURNSTILE_CLEARANCE_WAIT_SECONDS
             logger.info("Cloudflare clearance cookie observed, resuming target navigation")
             if clearance_resume_attempts < 2:
                 clearance_resume_attempts += 1
@@ -374,6 +380,11 @@ async def prime_cf_challenge(
             return True
 
         if await _has_cf_clearance(page, base_url):
+            if clearance_resume_attempts == 0:
+                if await _wait_for_challenge_exit(page, timeout_seconds=TURNSTILE_CLEARANCE_WAIT_SECONDS):
+                    logger.info("Challenge prewarm passed after automatic navigation")
+                    return True
+                elapsed += TURNSTILE_CLEARANCE_WAIT_SECONDS
             logger.info("Challenge prewarm obtained cf_clearance cookie; verifying target navigation")
             if clearance_resume_attempts >= 2:
                 logger.warning("Challenge prewarm clearance needs final target recovery")

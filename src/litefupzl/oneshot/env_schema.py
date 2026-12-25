@@ -19,7 +19,7 @@ class OneShotEnvConfig(BaseModel):
     duration_minutes: int = Field(default=40, ge=1, le=240)
     headless: bool = True
     output_dir: str = "output/litefupzl"
-    browser_name: Literal["camoufox", "chromium", "firefox", "patchright-chromium"] = "camoufox"
+    browser_name: Literal["camoufox", "chromium", "firefox", "patchright-chromium", "chrome"] = "camoufox"
     proxy_server: str | None = None
     virtual_display: bool = True
     cookie_refresh_enabled: bool = True
@@ -80,7 +80,7 @@ class CFProbeEnvConfig(BaseModel):
 
     headless: bool = True
     output_dir: str = "output/litefupzl"
-    browser_name: Literal["camoufox", "chromium", "firefox", "patchright-chromium"] = "camoufox"
+    browser_name: Literal["camoufox", "chromium", "firefox", "patchright-chromium", "chrome"] = "camoufox"
     proxy_server: str | None = None
     virtual_display: bool = True
     fingerprint: FingerprintConfig = Field(

@@ -180,7 +180,7 @@ async def test_handle_waiting_challenge_does_not_click_turnstile(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_handle_cf_challenge_resumes_navigation_after_clearance(monkeypatch):
+async def test_handle_cf_challenge_allows_automatic_navigation_after_clearance(monkeypatch):
     from litefupzl.browser import navigation
 
     states = iter(
@@ -209,7 +209,7 @@ async def test_handle_cf_challenge_resumes_navigation_after_clearance(monkeypatc
 
     await navigation.handle_cf_challenge(object(), timeout_seconds=10)
 
-    assert resumed == ["https://aapl.eu.cc/"]
+    assert resumed == []
 
 
 @pytest.mark.asyncio
@@ -303,10 +303,43 @@ async def test_prime_cf_uses_final_recovery_after_repeated_clearance_navigation(
         recovered.append(url)
         return True
 
+    async def still_waiting(_page, *, timeout_seconds):
+        assert timeout_seconds == navigation.TURNSTILE_CLEARANCE_WAIT_SECONDS
+        return False
+
     monkeypatch.setattr(navigation, "classify_cf_challenge", fake_classify)
     monkeypatch.setattr(navigation, "_has_cf_clearance", has_clearance)
     monkeypatch.setattr(navigation, "_resume_after_clearance", fake_resume)
     monkeypatch.setattr(navigation, "_recover_after_challenge_timeout", fake_recover)
+    monkeypatch.setattr(navigation, "_wait_for_challenge_exit", still_waiting)
 
     assert await navigation.prime_cf_challenge(Page(), "https://linux.do", timeout_seconds=30)
     assert recovered == ["https://linux.do/challenge"]
+
+
+@pytest.mark.asyncio
+async def test_prime_cf_preserves_all_cookies_while_waiting_for_automatic_navigation(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from litefupzl.browser import navigation
+
+    page = SimpleNamespace(
+        goto=AsyncMock(),
+        title=AsyncMock(return_value="Just a moment..."),
+        context=SimpleNamespace(clear_cookies=AsyncMock(), add_cookies=AsyncMock()),
+    )
+    monkeypatch.setattr(navigation, "classify_cf_challenge", AsyncMock(return_value={"active": True, "kind": "clearance_pending"}))
+    monkeypatch.setattr(navigation, "_has_cf_clearance", AsyncMock(return_value=True))
+    automatic_navigation = AsyncMock(return_value=True)
+    resumed = AsyncMock()
+    monkeypatch.setattr(navigation, "_wait_for_challenge_exit", automatic_navigation)
+    monkeypatch.setattr(navigation, "_resume_after_clearance", resumed)
+
+    assert await navigation.prime_cf_challenge(page, "https://linux.do")
+
+    automatic_navigation.assert_awaited_once_with(page, timeout_seconds=navigation.TURNSTILE_CLEARANCE_WAIT_SECONDS)
+    page.goto.assert_awaited_once_with("https://linux.do/challenge", timeout=30_000, wait_until="domcontentloaded")
+    resumed.assert_not_awaited()
+    page.context.clear_cookies.assert_not_awaited()
+    page.context.add_cookies.assert_not_awaited()

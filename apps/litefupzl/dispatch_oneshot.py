@@ -31,7 +31,11 @@ def dispatch_oneshot(*, repository: str, ref: str, token: str, opener=None) -> N
         f"https://api.github.com/repos/{repository}/actions/workflows/oneshot.yml/dispatches",
         data=json.dumps({
             "ref": ref,
-            "inputs": {"cookie_refresh_enabled": "configured"},
+            "inputs": {
+                "browser_backend": "auto",
+                "runner_os": "configured",
+                "cookie_refresh_enabled": "configured",
+            },
         }).encode("utf-8"),
         headers={
             "Authorization": f"Bearer {token}",

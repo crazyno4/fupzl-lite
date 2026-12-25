@@ -840,7 +840,7 @@ async def _create_browser_context(*, temp_profile: Path, config):
             controller = _CompositeController(controller, virtual_display)
         return controller, context, main_page, json_page
 
-    if config.browser_name == "patchright-chromium":
+    if config.browser_name in {"patchright-chromium", "chrome"}:
         from patchright.async_api import async_playwright as async_patchright
 
         pw = await async_patchright().start()
@@ -872,12 +872,21 @@ async def _create_browser_context(*, temp_profile: Path, config):
             "--no-sandbox",
         ]
 
-    browser = await browser_type.launch(**launch_kwargs)
-    context = await browser.new_context(
-        viewport=ctx_options["viewport"],
-        locale=ctx_options["locale"],
-        timezone_id=_oneshot_timezone_id(),
-    )
+    if config.browser_name == "chrome":
+        context = await browser_type.launch_persistent_context(
+            str(temp_profile),
+            channel="chrome",
+            no_viewport=True,
+            timezone_id=_oneshot_timezone_id(),
+            **launch_kwargs,
+        )
+    else:
+        browser = await browser_type.launch(**launch_kwargs)
+        context = await browser.new_context(
+            viewport=ctx_options["viewport"],
+            locale=ctx_options["locale"],
+            timezone_id=_oneshot_timezone_id(),
+        )
     if add_chromium_stealth_script:
         await context.add_init_script(_CHROMIUM_STEALTH_INIT_SCRIPT)
     main_page = await context.new_page()
@@ -924,7 +933,11 @@ def _build_proxy_options(config) -> dict | None:
 
 
 def _effective_headless(config, *, virtual_display_active: bool) -> bool:
-    if not getattr(config, "headless", True) and getattr(config, "virtual_display", True):
+    if (
+        platform.system() == "Linux"
+        and not getattr(config, "headless", True)
+        and getattr(config, "virtual_display", True)
+    ):
         return not virtual_display_active
     return bool(getattr(config, "headless", True))
 
