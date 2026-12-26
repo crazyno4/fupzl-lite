@@ -63,7 +63,7 @@ class _Response:
         self.request = type(
             "Request",
             (),
-            {"post_data": f"topic_id={topic_id}&topic_time=1000&timings%5B1%5D=1000"},
+            {"method": "POST", "post_data": f"topic_id={topic_id}&topic_time=1000&timings%5B1%5D=1000"},
         )()
 
 

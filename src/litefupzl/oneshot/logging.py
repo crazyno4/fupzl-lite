@@ -167,16 +167,22 @@ def tally_run_result(run_result: RunResult) -> None:
     required_step_failed = any(
         WarningCode.COOKIE_REFRESH_FAILED.value in slot.warning_codes
         or WarningCode.TIMINGS_REJECTED.value in slot.warning_codes
+        or slot.timings_rejection_count > 0
         or (WarningCode.TOPIC_FETCH_FAILED.value in slot.warning_codes and not slot.read_ok)
         for slot in run_result.slot_results
     )
-    if required_step_failed:
+    incomplete_read = any(
+        slot.status in {"success", "warning"}
+        and (not slot.login_ok or not slot.read_ok or slot.timings_success_count <= 0)
+        for slot in run_result.slot_results
+    )
+    if required_step_failed or incomplete_read or run_result.runtime_error_slots > 0:
         run_result.final_status = "runtime_error"
-    elif run_result.success_slots > 0 or run_result.warning_slots > 0:
-        run_result.final_status = "success"
     elif run_result.cf_blocked_slots > 0:
         run_result.final_status = "cf_blocked"
-    elif run_result.cookie_invalid_slots + run_result.account_blocked_slots == run_result.total_slots:
+    elif run_result.cookie_invalid_slots + run_result.account_blocked_slots > 0:
         run_result.final_status = "auth_failed"
+    elif run_result.total_slots > 0:
+        run_result.final_status = "success"
     else:
         run_result.final_status = "runtime_error"

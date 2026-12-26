@@ -184,6 +184,9 @@ async def test_orchestrator_retries_driver_crash_once(monkeypatch, tmp_path):
             started_at="2026-08-21T00:00:02+00:00",
             finished_at="2026-08-21T00:00:03+00:00",
             status=SlotStatus.SUCCESS,
+            login_ok=True,
+            read_ok=True,
+            timings_success_count=1,
         )
 
     monkeypatch.setattr(orchestrator, "load_oneshot_env", lambda: config)

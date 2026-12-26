@@ -283,11 +283,12 @@ async def test_final_cookie_refresh_emits_login_cookie_present_after_context_che
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("status", "warning_codes", "expected_exit", "expected_summary"),
+    ("status", "warning_codes", "reading_confirmed", "expected_exit", "expected_summary"),
     [
         pytest.param(
             SlotStatus.WARNING,
             [WarningCode.COOKIE_REFRESH_FAILED.value],
+            True,
             2,
             "runtime_error",
             id="persistence-failure-fails-oneshot",
@@ -295,6 +296,7 @@ async def test_final_cookie_refresh_emits_login_cookie_present_after_context_che
         pytest.param(
             SlotStatus.WARNING,
             [WarningCode.TIMINGS_REJECTED.value],
+            True,
             2,
             "runtime_error",
             id="timings-rejection-fails-oneshot",
@@ -302,6 +304,7 @@ async def test_final_cookie_refresh_emits_login_cookie_present_after_context_che
         pytest.param(
             SlotStatus.WARNING,
             [WarningCode.TOPIC_FETCH_FAILED.value],
+            False,
             2,
             "runtime_error",
             id="missing-topic-queue-fails-oneshot",
@@ -309,6 +312,7 @@ async def test_final_cookie_refresh_emits_login_cookie_present_after_context_che
         pytest.param(
             SlotStatus.WARNING,
             [WarningCode.NEW_TOPIC_TARGET_UNMET.value],
+            True,
             0,
             "success",
             id="unrelated-warning-keeps-compatible-exit-code",
@@ -316,6 +320,7 @@ async def test_final_cookie_refresh_emits_login_cookie_present_after_context_che
         pytest.param(
             SlotStatus.COOKIE_INVALID,
             [],
+            False,
             1,
             "auth_failed",
             id="login-failure-keeps-auth-exit-code",
@@ -323,7 +328,7 @@ async def test_final_cookie_refresh_emits_login_cookie_present_after_context_che
     ],
 )
 async def test_cookie_refresh_failure_is_not_reported_as_successful_oneshot(
-    monkeypatch, tmp_path, status, warning_codes, expected_exit, expected_summary
+    monkeypatch, tmp_path, status, warning_codes, reading_confirmed, expected_exit, expected_summary
 ):
     from litefupzl.oneshot import orchestrator
 
@@ -337,6 +342,9 @@ async def test_cookie_refresh_failure_is_not_reported_as_successful_oneshot(
             started_at=utc_now_iso(),
             finished_at=utc_now_iso(),
             status=status,
+            login_ok=status is SlotStatus.WARNING,
+            read_ok=reading_confirmed,
+            timings_success_count=int(reading_confirmed),
             warning_codes=list(warning_codes),
         )
 

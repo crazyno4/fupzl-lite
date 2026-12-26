@@ -13,7 +13,12 @@ TIMINGS_URL_CATEGORY = "/topics/timings"
 
 def _is_topics_timing_response(response) -> bool:
     parsed = urlsplit(response.url)
-    return parsed.hostname == "linux.do" and parsed.path == TIMINGS_URL_CATEGORY
+    request = getattr(response, "request", None)
+    return (
+        parsed.hostname == "linux.do"
+        and parsed.path == TIMINGS_URL_CATEGORY
+        and getattr(request, "method", None) == "POST"
+    )
 
 
 def _timings_failure_reason(headers: dict[str, str], body: str) -> str:

@@ -304,7 +304,7 @@ def test_oneshot_defaults_to_windows_and_probe_retains_ubuntu():
     assert probes["jobs"]["probe"]["runs-on"] == "ubuntu-24.04"
 
 
-def test_windows_oneshot_uses_pinned_dependencies_and_direct_browser_connection():
+def test_windows_oneshot_uses_pinned_dependencies_and_preserves_configured_proxy():
     workflow = load_workflow("oneshot.yml")
     job = workflow["jobs"]["oneshot"]
 
@@ -313,9 +313,16 @@ def test_windows_oneshot_uses_pinned_dependencies_and_direct_browser_connection(
         assert _step(workflow, "oneshot", name)["if"] == "runner.os == 'Linux'"
     install = _step(workflow, "oneshot", "Install dependencies")["run"]
     assert "python -m pip install --require-hashes --only-binary=:all: -r requirements-windows.lock" in install
-    run = _step(workflow, "oneshot", "Run oneshot")["run"]
-    assert 'if [ "$RUNNER_OS" = "Windows" ]; then' in run
-    assert "unset LITEFUPZL_PROXY_SERVER FUCKPZL_ONESHOT_PROXY_SERVER" in run
+    run_step = _step(workflow, "oneshot", "Run oneshot")
+    run = run_step["run"]
+    assert "unset LITEFUPZL_PROXY_SERVER" not in run
+    assert "unset FUCKPZL_ONESHOT_PROXY_SERVER" not in run
+    assert "LITEFUPZL_PROXY_SERVER" not in job["env"]
+    assert run_step["env"]["LITEFUPZL_PROXY_SERVER"] == (
+        "${{ vars.LITEFUPZL_PROXY_SERVER || vars.FUCKPZL_ONESHOT_PROXY_SERVER || "
+        "secrets.LITEFUPZL_PROXY_SERVER || secrets.FUCKPZL_ONESHOT_PROXY_SERVER || "
+        "(runner.os == 'Linux' && 'http://127.0.0.1:1080' || '') }}"
+    )
 
     lock = (ROOT / "requirements-windows.lock").read_text(encoding="utf-8")
     assert "tzdata==2026.6" in lock

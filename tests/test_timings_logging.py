@@ -24,10 +24,10 @@ def test_topics_timings_event_preserves_browser_and_status():
 
 
 class _Response:
-    def __init__(self, status: int, post_data: str | None):
+    def __init__(self, status: int, post_data: str | None, *, method: str = "POST"):
         self.url = "https://linux.do/topics/timings"
         self.status = status
-        self.request = type("Request", (), {"post_data": post_data})()
+        self.request = type("Request", (), {"post_data": post_data, "method": method})()
 
 
 @pytest.mark.asyncio
@@ -46,6 +46,44 @@ async def test_topic_timings_tracker_requires_matching_http_200():
     assert await tracker.wait_for_confirmation(42, timeout_seconds=0) is True
     assert tracker.response_count == 3
     assert tracker.success_count == 2
+    assert tracker.rejection_count == 0
+
+
+@pytest.mark.parametrize("status", [200, 404])
+def test_topic_timings_tracker_ignores_get_responses(status):
+    from litefupzl.oneshot.timings import TopicTimingsTracker
+
+    tracker = TopicTimingsTracker()
+    tracker.prepare(42)
+
+    tracker.observe_response(_Response(status, "topic_id=42", method="GET"))
+
+    assert tracker.response_count == 0
+    assert tracker.success_count == 0
+    assert tracker.rejection_count == 0
+    assert tracker.is_confirmed(42) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [200, 404])
+async def test_topic_timings_observer_ignores_get_responses(status):
+    from types import SimpleNamespace
+
+    from litefupzl.oneshot.logging import PublicRecorder
+    from litefupzl.oneshot.timings import TopicTimingsTracker, attach_topics_timing_observer
+
+    callbacks = {}
+    page = SimpleNamespace(on=lambda event, callback: callbacks.update({event: callback}))
+    recorder = PublicRecorder("output/test-timings")
+    tracker = TopicTimingsTracker()
+    drain = attach_topics_timing_observer(page, recorder, "slot-001", "chrome", tracker=tracker)
+
+    callbacks["response"](_Response(status, "topic_id=42", method="GET"))
+    await drain()
+
+    assert recorder.timeline == []
+    assert tracker.response_count == 0
+    assert tracker.success_count == 0
     assert tracker.rejection_count == 0
 
 
@@ -146,3 +184,136 @@ def test_public_logger_outputs_each_public_event_once(capsys):
     captured = capsys.readouterr()
     assert captured.err.count("system config loaded") == 1
     assert "PREEXISTING" not in captured.err
+
+
+@pytest.mark.parametrize(
+    ("login_ok", "read_ok", "timings_success_count", "warning_codes"),
+    [
+        pytest.param(False, True, 1, [], id="login-unconfirmed"),
+        pytest.param(True, False, 1, ["READ_FAILED"], id="reading-failed"),
+        pytest.param(True, False, 0, ["NEW_TOPIC_TARGET_UNMET"], id="no-reading-before-budget"),
+        pytest.param(True, True, 0, [], id="no-timings-confirmation"),
+    ],
+)
+@pytest.mark.parametrize("status", ["success", "warning"])
+def test_run_summary_requires_authenticated_timing_confirmed_read(
+    login_ok, read_ok, timings_success_count, warning_codes, status
+):
+    from litefupzl.oneshot.logging import tally_run_result
+    from litefupzl.oneshot.models import RunResult, SlotResult
+
+    slot = SlotResult(
+        slot_index=1,
+        slot_alias="slot-001",
+        started_at="2026-12-26T00:00:00+00:00",
+        status=status,
+        login_ok=login_ok,
+        read_ok=read_ok,
+        timings_success_count=timings_success_count,
+        cookie_refresh_ok=True,
+        warning_codes=warning_codes,
+    )
+    result = RunResult(started_at=slot.started_at, slot_results=[slot])
+
+    tally_run_result(result)
+
+    assert result.final_status == "runtime_error"
+
+
+@pytest.mark.parametrize("cookie_refresh_ok", [False, True])
+@pytest.mark.parametrize("warning_codes", [[], ["NEW_TOPIC_TARGET_UNMET"]])
+def test_run_summary_accepts_confirmed_read_with_nonfatal_quota_warning(
+    cookie_refresh_ok, warning_codes
+):
+    from litefupzl.oneshot.logging import tally_run_result
+    from litefupzl.oneshot.models import RunResult, SlotResult, SlotStatus
+
+    slot = SlotResult(
+        slot_index=1,
+        slot_alias="slot-001",
+        started_at="2026-12-26T00:00:00+00:00",
+        status=SlotStatus.WARNING,
+        login_ok=True,
+        read_ok=True,
+        timings_success_count=1,
+        cookie_refresh_ok=cookie_refresh_ok,
+        warning_codes=warning_codes,
+    )
+    result = RunResult(started_at=slot.started_at, slot_results=[slot])
+
+    tally_run_result(result)
+
+    assert result.final_status == "success"
+
+
+@pytest.mark.parametrize(
+    ("failed_status", "expected_status"),
+    [
+        ("runtime_error", "runtime_error"),
+        ("cf_blocked", "cf_blocked"),
+        ("cookie_invalid", "auth_failed"),
+        ("account_blocked", "auth_failed"),
+    ],
+)
+@pytest.mark.parametrize("failed_slot_first", [False, True])
+def test_run_summary_preserves_failure_alongside_successful_slot(
+    failed_status, expected_status, failed_slot_first
+):
+    from litefupzl.oneshot.logging import tally_run_result
+    from litefupzl.oneshot.models import RunResult, SlotResult, SlotStatus
+
+    successful = SlotResult(
+        slot_index=1,
+        slot_alias="slot-001",
+        started_at="2026-12-26T00:00:00+00:00",
+        status=SlotStatus.SUCCESS,
+        login_ok=True,
+        read_ok=True,
+        timings_success_count=1,
+    )
+    failed = SlotResult(
+        slot_index=2,
+        slot_alias="slot-002",
+        started_at=successful.started_at,
+        status=failed_status,
+    )
+    slots = [failed, successful] if failed_slot_first else [successful, failed]
+    result = RunResult(started_at=successful.started_at, slot_results=slots)
+
+    tally_run_result(result)
+
+    assert result.final_status == expected_status
+    assert result.total_slots == 2
+    assert result.success_slots == 1
+
+
+def test_run_summary_rejects_failed_timings_even_without_warning_code():
+    from litefupzl.oneshot.logging import tally_run_result
+    from litefupzl.oneshot.models import RunResult, SlotResult, SlotStatus
+
+    slot = SlotResult(
+        slot_index=1,
+        slot_alias="slot-001",
+        started_at="2026-12-26T00:00:00+00:00",
+        status=SlotStatus.SUCCESS,
+        login_ok=True,
+        read_ok=True,
+        timings_success_count=1,
+        timings_rejection_count=1,
+    )
+    result = RunResult(started_at=slot.started_at, slot_results=[slot])
+
+    tally_run_result(result)
+
+    assert result.final_status == "runtime_error"
+
+
+def test_run_summary_without_slots_is_runtime_error():
+    from litefupzl.oneshot.logging import tally_run_result
+    from litefupzl.oneshot.models import RunResult
+
+    result = RunResult(started_at="2026-12-26T00:00:00+00:00")
+
+    tally_run_result(result)
+
+    assert result.final_status == "runtime_error"
