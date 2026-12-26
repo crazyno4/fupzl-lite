@@ -793,7 +793,7 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
             result.timings_response_count = timings_tracker.response_count
             result.timings_success_count = timings_tracker.success_count
             result.timings_rejection_count = timings_tracker.rejection_count
-            if timings_tracker.rejection_count > 0 and timings_tracker.success_count == 0:
+            if timings_tracker.rejection_count > 0:
                 result.read_ok = False
                 result.read_same_context_ok = False
                 result.warning_codes.append(WarningCode.TIMINGS_REJECTED.value)
