@@ -174,6 +174,8 @@ async def test_run_slot_counts_only_explicit_unseen_with_matching_timings_200(mo
         return current_page, True
 
     async def fake_safe_goto(_page, url, *args, **kwargs):
+        if url == "about:blank":
+            return
         topic_id = int(url.rsplit("/", 1)[-1])
         if topic_id != 2:
             response = _Response(topic_id)

@@ -336,3 +336,19 @@ def test_run_summary_distinguishes_recovered_rate_limit_from_historical_rejectio
     tally_run_result(result)
 
     assert result.final_status == expected
+
+
+def test_run_summary_rejects_unconfirmed_request_even_without_warning_code():
+    from litefupzl.oneshot.logging import tally_run_result
+    from litefupzl.oneshot.models import RunResult, SlotResult, SlotStatus
+
+    slot = SlotResult(
+        slot_index=1, slot_alias="slot-001", started_at="synthetic",
+        status=SlotStatus.SUCCESS, login_ok=True, read_ok=True, timings_success_count=1,
+        timings_unconfirmed_count=1,
+    )
+    result = RunResult(started_at=slot.started_at, slot_results=[slot])
+
+    tally_run_result(result)
+
+    assert result.final_status == "runtime_error"

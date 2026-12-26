@@ -278,6 +278,7 @@ def test_build_report_drops_malicious_and_identity_fields(tmp_path):
         "rejected": 10,
         "rate_limited": 0,
         "rate_limit_recovered": 0,
+        "unconfirmed": 0,
         "unresolved_rejections": 10,
     }
     assert built["slots"][0]["status"] == "unknown"
@@ -314,6 +315,7 @@ def test_report_retains_rate_limit_recovery_counts():
             "timings_rate_limited_count": 2,
             "timings_recovered_rate_limit_count": 2,
             "timings_unresolved_rejection_count": 1,
+            "timings_unconfirmed_count": 1,
         },
         {},
     )
@@ -324,6 +326,7 @@ def test_report_retains_rate_limit_recovery_counts():
         "rejected": 3,
         "rate_limited": 2,
         "rate_limit_recovered": 2,
+        "unconfirmed": 1,
         "unresolved_rejections": 1,
     }
 

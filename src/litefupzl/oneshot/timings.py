@@ -16,6 +16,7 @@ from litefupzl.oneshot.logging import PublicRecorder
 TIMINGS_URL_CATEGORY = "/topics/timings"
 _RATE_LIMIT_DEFAULT_WAIT_SECONDS = 65.0
 _RATE_LIMIT_MAX_CONSECUTIVE_RETRIES = 2
+_TIMINGS_DRAIN_TIMEOUT_SECONDS = 1.0
 
 
 def _retry_after_seconds(value: str | None, *, now: float | None = None) -> float:
@@ -79,10 +80,14 @@ class TopicTimingsTracker:
         self.rejection_count = 0
         self.rate_limited_count = 0
         self.recovered_rate_limit_count = 0
+        self.unconfirmed_count = 0
         self._rate_limits: dict[int | None, _RateLimitState] = {}
         self._rate_limit_event = asyncio.Event()
         self._request_sequence = 0
         self._requests: dict[object, int] = {}
+        self._pending_requests: set[object] = set()
+        self._requests_settled = asyncio.Event()
+        self._requests_settled.set()
 
     @property
     def has_pending_rate_limit(self) -> bool:
@@ -111,9 +116,41 @@ class TopicTimingsTracker:
         if address.hostname == "linux.do" and address.path == TIMINGS_URL_CATEGORY:
             self._request_sequence += 1
             self._requests[request] = self._request_sequence
+            self._pending_requests.add(request)
+            self._requests_settled.clear()
 
     def forget_request(self, request) -> None:
+        if request in self._pending_requests:
+            self.unconfirmed_count += 1
+        self._finish_request(request)
+
+    def observe_request_finished(self, request) -> None:
+        if request in self._requests:
+            # A completed request without an observed response has no usable
+            # HTTP result and cannot prove that reading was accepted.
+            self.unconfirmed_count += 1
+        self._finish_request(request)
+
+    def _finish_request(self, request) -> None:
         self._requests.pop(request, None)
+        self._pending_requests.discard(request)
+        if not self._pending_requests:
+            self._requests_settled.set()
+
+    async def wait_for_settlement(self, *, timeout_seconds: float) -> bool:
+        if not self._pending_requests:
+            return True
+        try:
+            await asyncio.wait_for(self._requests_settled.wait(), timeout=timeout_seconds)
+        except TimeoutError:
+            return False
+        return True
+
+    def mark_unsettled_requests(self) -> None:
+        self.unconfirmed_count += len(self._pending_requests)
+        self._pending_requests.clear()
+        self._requests.clear()
+        self._requests_settled.set()
 
     def begin_rate_limit_retry(self, topic_id: int) -> bool:
         state = self._rate_limits.get(topic_id)
@@ -288,11 +325,15 @@ def attach_topics_timing_observer(
             task.add_done_callback(pending.discard)
 
     async def drain_observations() -> None:
+        if tracker is not None:
+            await tracker.wait_for_settlement(timeout_seconds=_TIMINGS_DRAIN_TIMEOUT_SECONDS)
+            tracker.mark_unsettled_requests()
         try:
             page.remove_listener("response", on_response)
             if tracker is not None:
                 page.remove_listener("request", tracker.observe_request)
                 page.remove_listener("requestfailed", tracker.forget_request)
+                page.remove_listener("requestfinished", tracker.observe_request_finished)
         except Exception:
             pass
         if pending:
@@ -306,4 +347,5 @@ def attach_topics_timing_observer(
     if tracker is not None:
         page.on("request", tracker.observe_request)
         page.on("requestfailed", tracker.forget_request)
+        page.on("requestfinished", tracker.observe_request_finished)
     return drain_observations
