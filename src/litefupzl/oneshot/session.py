@@ -877,7 +877,6 @@ async def _create_browser_context(*, temp_profile: Path, config):
             str(temp_profile),
             channel="chrome",
             no_viewport=True,
-            timezone_id=_oneshot_timezone_id(),
             **launch_kwargs,
         )
     else:
@@ -889,7 +888,10 @@ async def _create_browser_context(*, temp_profile: Path, config):
         )
     if add_chromium_stealth_script:
         await context.add_init_script(_CHROMIUM_STEALTH_INIT_SCRIPT)
-    main_page = await context.new_page()
+    if config.browser_name == "chrome" and context.pages:
+        main_page = context.pages[0]
+    else:
+        main_page = await context.new_page()
     json_page = await context.new_page()
     if virtual_display is not None:
         pw = _CompositeController(pw, virtual_display)

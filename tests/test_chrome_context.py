@@ -6,7 +6,10 @@ import pytest
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("proxy_server", [None, "http://127.0.0.1:1080"])
-async def test_chrome_uses_system_channel_and_one_persistent_context(monkeypatch, tmp_path, proxy_server):
+@pytest.mark.parametrize("has_initial_page", [False, True])
+async def test_chrome_uses_native_system_context(
+    monkeypatch, tmp_path, proxy_server, has_initial_page,
+):
     import patchright.async_api
     from litefupzl.oneshot import session
     from litefupzl.oneshot.env_schema import OneShotEnvConfig
@@ -16,7 +19,9 @@ async def test_chrome_uses_system_channel_and_one_persistent_context(monkeypatch
         proxy_server=proxy_server,
     )
     first_page, second_page = object(), object()
-    context = SimpleNamespace(new_page=AsyncMock(side_effect=[first_page, second_page]))
+    initial_pages = [first_page] if has_initial_page else []
+    new_pages = [second_page] if has_initial_page else [first_page, second_page]
+    context = SimpleNamespace(pages=initial_pages, new_page=AsyncMock(side_effect=new_pages))
     chromium = SimpleNamespace(
         launch=AsyncMock(), launch_persistent_context=AsyncMock(return_value=context),
     )
@@ -33,13 +38,13 @@ async def test_chrome_uses_system_channel_and_one_persistent_context(monkeypatch
     expected = {
         "channel": "chrome",
         "no_viewport": True,
-        "timezone_id": "Asia/Shanghai",
         "headless": False,
     }
     if proxy_server:
         expected["proxy"] = {"server": proxy_server}
     chromium.launch_persistent_context.assert_awaited_once_with(str(tmp_path), **expected)
     chromium.launch.assert_not_awaited()
+    assert context.new_page.await_count == len(new_pages)
     assert actual == (controller, context, first_page, second_page)
 
 
