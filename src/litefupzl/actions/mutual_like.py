@@ -77,6 +77,7 @@ def collect_candidates_for_target(
     now: datetime | None = None,
     user_agent: str | None = None,
     http_session=None,
+    stop_event: Event | None = None,
 ) -> list[MutualLikeCandidate]:
     """Fetch recent replies and topic first-post candidates for one target."""
     reference_now = _as_utc(now or datetime.now(timezone.utc))
@@ -91,6 +92,8 @@ def collect_candidates_for_target(
     ):
         offset = 0
         for _page in range(_MAX_USER_ACTION_PAGES):
+            if stop_event is not None and stop_event.is_set():
+                break
             actions = fetch_user_actions_via_http(
                 cookies,
                 base_url,
@@ -261,6 +264,7 @@ def run_mutual_like_pass(
                 now=reference_now,
                 user_agent=user_agent,
                 **({"http_session": http_session} if http_session is not None else {}),
+                **({"stop_event": stop_event} if stop_event is not None else {}),
             )
         except Exception as exc:
             status = _status_from_exception(exc)

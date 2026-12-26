@@ -272,6 +272,146 @@ def _mark_browser_driver_crash(
     )
 
 
+class _TimingsRateLimitPause(Exception):
+    """Interrupt active work while the same browser is rate-limited."""
+
+
+async def _run_until_timings_rate_limit(operation, tracker: TopicTimingsTracker, *, page):
+    work = asyncio.ensure_future(operation)
+    rate_limit = asyncio.create_task(tracker.wait_for_rate_limit())
+    try:
+        if not tracker.rate_limit_pause_requested:
+            await asyncio.wait({work, rate_limit}, return_when=asyncio.FIRST_COMPLETED)
+        if tracker.rate_limit_pause_requested:
+            # Stop the document while a cancelled HTTP worker drains and syncs
+            # durable cookie rotations. Waiting for that worker first would
+            # leave the frontend issuing periodic requests during the cooldown.
+            work.cancel()
+            await asyncio.wait_for(safe_goto(page, "about:blank"), timeout=10)
+            raise _TimingsRateLimitPause
+        return await work
+    finally:
+        for task in (work, rate_limit):
+            if not task.done() and not task.cancelling():
+                task.cancel()
+        await asyncio.gather(work, rate_limit, return_exceptions=True)
+
+
+async def _read_topic_before_deadline(page, url: str, deadline: float) -> tuple[bool, str | None]:
+    stage = "navigate"
+    try:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        await asyncio.wait_for(safe_goto(page, url), timeout=remaining)
+        stage = "dwell"
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        await asyncio.wait_for(random_delay(800, 1800), timeout=remaining)
+        stage = "read"
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        return await asyncio.wait_for(
+            _read_topic_to_bottom(page, remaining_seconds=max(1, int(remaining))),
+            timeout=remaining,
+        )
+    except SessionFatalError:
+        raise
+    except TimeoutError:
+        return False, "READ_FAILED_TOPIC_BUDGET_EXHAUSTED"
+    except Exception:
+        return False, (
+            "READ_FAILED_NAVIGATE_EXCEPTION" if stage == "navigate" else "READ_FAILED_SCROLL_EXCEPTION"
+        )
+
+
+async def _recover_timings_rate_limits(
+    page,
+    tracker: TopicTimingsTracker,
+    *,
+    topic_urls: dict[int, str],
+    deadline: float,
+    recorder: PublicRecorder,
+    slot_alias: str,
+) -> bool:
+    """Park the document, honor the server wait, then confirm a fresh natural POST."""
+    while tracker.has_pending_rate_limit:
+        recorder.emit(slot_alias, "timings-rate-limit", "backoff", code="HTTP_429")
+        # A Python sleep leaves Discourse's periodic XHR active. An empty page
+        # stops those timers while this context retains its cookies and listener.
+        await asyncio.wait_for(safe_goto(page, "about:blank"), timeout=10)
+        while True:
+            if any(topic_id not in topic_urls for topic_id in tracker.pending_rate_limit_topics):
+                recorder.emit(slot_alias, "timings-rate-limit", "failed", code="TOPIC_PROOF_MISSING")
+                return False
+            now = time.monotonic()
+            delay = max(0.0, tracker.rate_limit_not_before - now)
+            if delay >= deadline - now or now >= deadline:
+                recorder.emit(slot_alias, "timings-rate-limit", "failed", code="BACKOFF_EXCEEDS_BUDGET")
+                return False
+            if delay <= 0:
+                break
+            await asyncio.sleep(min(1.0, delay))
+        topic_id = tracker.pending_rate_limit_topics[0]
+        if not tracker.begin_rate_limit_retry(topic_id):
+            recorder.emit(slot_alias, "timings-rate-limit", "failed", code="RECOVERY_ATTEMPTS_EXHAUSTED")
+            return False
+        recorder.emit(slot_alias, "timings-rate-limit", "resumed", code="NATURAL_POST_REQUIRED")
+        recovered_before = tracker.recovered_rate_limit_count
+        try:
+            await _run_until_timings_rate_limit(
+                _read_topic_before_deadline(page, topic_urls[topic_id], min(deadline, time.monotonic() + 30)),
+                tracker,
+                page=page,
+            )
+            await _run_until_timings_rate_limit(
+                tracker.wait_for_confirmation(
+                    topic_id, timeout_seconds=min(10.0, max(0.0, deadline - time.monotonic())),
+                ),
+                tracker,
+                page=page,
+            )
+        except _TimingsRateLimitPause:
+            continue
+        if tracker.recovered_rate_limit_count > recovered_before:
+            recorder.emit(
+                slot_alias, "timings-rate-limit", "recovered",
+                code=f"COUNT_{tracker.recovered_rate_limit_count}",
+            )
+    return True
+
+
+async def _read_topic_with_rate_limit_recovery(
+    page,
+    topic: Topic,
+    tracker: TopicTimingsTracker,
+    *,
+    topic_urls: dict[int, str],
+    topic_deadline: float,
+    deadline: float,
+    recorder: PublicRecorder,
+    slot_alias: str,
+) -> tuple[bool, str | None]:
+    while True:
+        if tracker.has_pending_rate_limit:
+            recovered = await _recover_timings_rate_limits(
+                page, tracker, topic_urls=topic_urls, deadline=deadline,
+                recorder=recorder, slot_alias=slot_alias,
+            )
+            if not recovered:
+                return False, "READ_FAILED_TIMINGS_RATE_LIMIT"
+            topic_deadline = deadline
+        try:
+            return await _run_until_timings_rate_limit(
+                _read_topic_before_deadline(page, topic.url, topic_deadline), tracker,
+                page=page,
+            )
+        except _TimingsRateLimitPause:
+            continue
+
+
 async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -> SlotResult:
     """Execute one cookie slot in oneshot mode."""
     new_topic_target = _new_topic_target(config)
@@ -571,8 +711,16 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
         topic_index = 0
         read_warning_seen = False
         last_read_failure_code: str | None = None
+        topic_urls = {topic.id: topic.url for topic in topic_list}
 
         while time.monotonic() < deadline:
+            if timings_tracker.has_pending_rate_limit:
+                recovered = await _recover_timings_rate_limits(
+                    main_page, timings_tracker, topic_urls=topic_urls, deadline=deadline,
+                    recorder=recorder, slot_alias=slot.slot_alias,
+                )
+                if not recovered:
+                    break
             _reconcile_confirmed_new_topics(
                 eligible_topic_ids=countable_new_topic_ids,
                 counted_topic_ids=counted_new_topic_ids,
@@ -587,19 +735,26 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
                         result.new_topic_target - result.new_topics_confirmed,
                     )
                     initial_pages, max_pages = _topic_prefetch_page_range(config)
-                    refill = await _build_topic_queue(
-                        slot_cookies,
-                        config,
-                        pages=initial_pages if remaining_target else 1,
-                        max_pages=max_pages if remaining_target else 1,
-                        minimum_unseen_topics=remaining_target,
-                        user_agent=browser_user_agent,
-                        browser_context=context,
-                        http_session=http_session,
-                        json_page=json_page,
+                    refill = await _run_until_timings_rate_limit(
+                        _build_topic_queue(
+                            slot_cookies,
+                            config,
+                            pages=initial_pages if remaining_target else 1,
+                            max_pages=max_pages if remaining_target else 1,
+                            minimum_unseen_topics=remaining_target,
+                            user_agent=browser_user_agent,
+                            browser_context=context,
+                            http_session=http_session,
+                            json_page=json_page,
+                        ),
+                        timings_tracker,
+                        page=main_page,
                     )
                     refill.sort(key=lambda topic: not _is_countable_new_topic(topic))
                     _append_unique_topics(topic_list, refill)
+                    topic_urls.update((topic.id, topic.url) for topic in refill)
+                except _TimingsRateLimitPause:
+                    continue
                 except Exception:
                     result.warning_codes.append(WarningCode.TOPIC_FETCH_FAILED.value)
                     recorder.emit(slot.slot_alias, "topic-refill", "warning", level="warning", code=WarningCode.TOPIC_FETCH_FAILED.value)
@@ -634,35 +789,11 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
             topic_deadline = min(deadline, time.monotonic() + topic_budget_seconds)
 
             timings_tracker.prepare(topic.id)
-            topic_stage = "navigate"
             try:
-                navigation_timeout = max(0.0, topic_deadline - time.monotonic())
-                if navigation_timeout <= 0:
-                    raise TimeoutError
-                await asyncio.wait_for(
-                    safe_goto(main_page, topic.url),
-                    timeout=navigation_timeout,
-                )
-
-                topic_stage = "dwell"
-                dwell_timeout = max(0.0, topic_deadline - time.monotonic())
-                if dwell_timeout <= 0:
-                    raise TimeoutError
-                await asyncio.wait_for(
-                    random_delay(800, 1800),
-                    timeout=dwell_timeout,
-                )
-
-                topic_stage = "read"
-                read_timeout = max(0.0, topic_deadline - time.monotonic())
-                if read_timeout <= 0:
-                    raise TimeoutError
-                read_completed, read_failure_code = await asyncio.wait_for(
-                    _read_topic_to_bottom(
-                        main_page,
-                        remaining_seconds=max(1, int(read_timeout)),
-                    ),
-                    timeout=read_timeout,
+                read_completed, read_failure_code = await _read_topic_with_rate_limit_recovery(
+                    main_page, topic, timings_tracker, topic_urls=topic_urls,
+                    topic_deadline=topic_deadline, deadline=deadline,
+                    recorder=recorder, slot_alias=slot.slot_alias,
                 )
                 if read_completed:
                     result.read_ok = True
@@ -680,11 +811,7 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
                 last_read_failure_code = "READ_FAILED_TOPIC_BUDGET_EXHAUSTED"
             except Exception:
                 read_warning_seen = True
-                last_read_failure_code = (
-                    "READ_FAILED_NAVIGATE_EXCEPTION"
-                    if topic_stage == "navigate"
-                    else "READ_FAILED_SCROLL_EXCEPTION"
-                )
+                last_read_failure_code = "READ_FAILED_SCROLL_EXCEPTION"
             finally:
                 _reconcile_confirmed_new_topics(
                     eligible_topic_ids=countable_new_topic_ids,
@@ -694,15 +821,19 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
                     recorder=recorder,
                 )
                 target_still_missing = result.new_topics_confirmed < result.new_topic_target
-                if is_countable_new_topic and target_still_missing:
+                if is_countable_new_topic and target_still_missing and not timings_tracker.has_pending_rate_limit:
                     confirmation_timeout = min(
                         _ONESHOT_TOPIC_TIMINGS_CONFIRM_TIMEOUT_SECONDS,
                         max(0.0, topic_deadline - time.monotonic()),
                     )
-                    timings_confirmed = await timings_tracker.wait_for_confirmation(
-                        topic.id,
-                        timeout_seconds=confirmation_timeout,
-                    )
+                    try:
+                        timings_confirmed = await _run_until_timings_rate_limit(
+                            timings_tracker.wait_for_confirmation(topic.id, timeout_seconds=confirmation_timeout),
+                            timings_tracker,
+                            page=main_page,
+                        )
+                    except _TimingsRateLimitPause:
+                        timings_confirmed = False
                 else:
                     # Once the hard minimum is met, keep reading without adding
                     # a five-second confirmation stall to every later topic.
@@ -723,6 +854,8 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
                         code="TIMINGS_NOT_CONFIRMED",
                     )
 
+            if timings_tracker.has_pending_rate_limit:
+                continue
             if _should_run_mutual_like_pass(
                 mutual_like_done=mutual_like_done,
                 mutual_like_enabled=bool(getattr(config, "mutual_like_users", [])),
@@ -731,17 +864,24 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
                 now=time.monotonic(),
             ):
                 mutual_like_done = True
-                await _run_midpoint_mutual_like_pass(
-                    slot_cookies=slot_cookies,
-                    config=config,
-                    result=result,
-                    recorder=recorder,
-                    slot_alias=slot.slot_alias,
-                    actor_username=username,
-                    user_agent=browser_user_agent,
-                    browser_context=context,
-                    http_session=http_session,
-                )
+                try:
+                    await _run_until_timings_rate_limit(
+                        _run_midpoint_mutual_like_pass(
+                            slot_cookies=slot_cookies,
+                            config=config,
+                            result=result,
+                            recorder=recorder,
+                            slot_alias=slot.slot_alias,
+                            actor_username=username,
+                            user_agent=browser_user_agent,
+                            browser_context=context,
+                            http_session=http_session,
+                        ),
+                        timings_tracker,
+                        page=main_page,
+                    )
+                except _TimingsRateLimitPause:
+                    continue
 
         _reconcile_confirmed_new_topics(
             eligible_topic_ids=countable_new_topic_ids,
@@ -787,13 +927,25 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
             recorder.emit(slot.slot_alias, "slot", "failed", level="error", code="RUNTIME_ERROR")
         return _finish_result(result)
     finally:
+        if timings_tracker is not None and timings_tracker.has_pending_rate_limit and main_page is not None:
+            try:
+                await asyncio.wait_for(safe_goto(main_page, "about:blank"), timeout=10)
+            except Exception:
+                pass
         if drain_timings_observations is not None:
             await drain_timings_observations()
         if timings_tracker is not None:
             result.timings_response_count = timings_tracker.response_count
             result.timings_success_count = timings_tracker.success_count
             result.timings_rejection_count = timings_tracker.rejection_count
-            if timings_tracker.rejection_count > 0:
+            result.timings_rate_limited_count = timings_tracker.rate_limited_count
+            result.timings_recovered_rate_limit_count = timings_tracker.recovered_rate_limit_count
+            result.timings_unresolved_rejection_count = timings_tracker.unresolved_rejection_count
+            if timings_tracker.rate_limited_count > 0:
+                result.warning_codes.append(WarningCode.TIMINGS_RATE_LIMITED.value)
+                if result.status == SlotStatus.SUCCESS:
+                    result.status = SlotStatus.WARNING
+            if timings_tracker.unresolved_rejection_count > 0:
                 result.read_ok = False
                 result.read_same_context_ok = False
                 result.warning_codes.append(WarningCode.TIMINGS_REJECTED.value)
@@ -2431,6 +2583,7 @@ async def _build_topic_queue(
                 http_session,
                 get_latest_topics_pages_via_http,
                 *args,
+                cooperative_cancel=True,
                 **kwargs,
             )
         else:

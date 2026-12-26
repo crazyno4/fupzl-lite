@@ -262,3 +262,55 @@ async def test_browser_topic_fallback_propagates_the_first_page_failure(monkeypa
 
     with pytest.raises(RuntimeError, match="browser challenge failed"):
         await session._build_topic_queue([], config, json_page=object())
+
+
+@pytest.mark.parametrize("cancel_before_start", [False, True])
+def test_http_pagination_stops_before_issuing_another_page(monkeypatch, cancel_before_start):
+    from threading import Event
+
+    from litefupzl.discourse import http_bypass
+
+    stop_event = Event()
+    requested = []
+
+    def fetch(_cookies, url, **kwargs):
+        requested.append(url)
+        stop_event.set()
+        return _latest_payload(_topic(42, unseen=True))
+
+    monkeypatch.setattr(http_bypass, "fetch_json", fetch)
+    if cancel_before_start:
+        stop_event.set()
+    topics = http_bypass.get_latest_topics_pages_via_http(
+        [], "https://linux.do", pages=7, stop_event=stop_event,
+    )
+
+    assert requested == ([] if cancel_before_start else ["https://linux.do/latest.json"])
+    assert [topic.id for topic in topics] == ([] if cancel_before_start else [42])
+
+
+@pytest.mark.asyncio
+async def test_cancelled_browser_topic_fallback_starts_no_more_pages(monkeypatch):
+    import asyncio
+
+    from litefupzl.oneshot import session
+
+    started = asyncio.Event()
+    requested = []
+
+    def blocked_http(*args, **kwargs):
+        raise RuntimeError("HTTP 403")
+
+    async def fetch(_page, url):
+        requested.append(url)
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(session, "get_latest_topics_pages_via_http", blocked_http)
+    monkeypatch.setattr(session, "fetch_json_via_browser", fetch)
+    task = asyncio.create_task(session._build_topic_queue([], SimpleNamespace(duration_minutes=1), json_page=object()))
+    await asyncio.wait_for(started.wait(), timeout=1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert requested == ["https://linux.do/latest.json"]

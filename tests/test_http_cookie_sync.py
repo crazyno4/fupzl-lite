@@ -158,6 +158,57 @@ class _BrowserCookieContext:
 
 
 @pytest.mark.asyncio
+async def test_cancelled_topic_refill_stops_pagination_after_rotating_cookie(monkeypatch):
+    from threading import Event
+
+    from litefupzl.discourse import http_bypass
+    from litefupzl.oneshot import session
+
+    started = Event()
+    release = Event()
+    requested = []
+    stop_events = []
+    cookies = [{"name": "_t", "value": "initial", "domain": "linux.do", "path": "/"}]
+    context = _BrowserCookieContext(cookies)
+    http_session = http_bypass.create_authenticated_session(cookies)
+
+    def fetch(_cookies, url, *, http_session, **kwargs):
+        requested.append(url)
+        started.set()
+        assert release.wait(2)
+        http_session.cookies.jar.set_cookie(http_bypass._http_cookie_from_browser(
+            {"name": "_t", "value": "rotated", "domain": "linux.do", "path": "/"},
+        ))
+        return {"topic_list": {"topics": [{
+            "id": 42, "title": "redacted", "slug": "topic", "unseen": True, "unread_posts": 1,
+        }]}}
+
+    def pages(*args, stop_event=None, **kwargs):
+        stop_events.append(stop_event)
+        return http_bypass.get_latest_topics_pages_via_http(*args, stop_event=stop_event, **kwargs)
+
+    monkeypatch.setattr(http_bypass, "fetch_json", fetch)
+    monkeypatch.setattr(session, "get_latest_topics_pages_via_http", pages)
+    task = asyncio.create_task(session._build_topic_queue(
+        cookies, SimpleNamespace(duration_minutes=1), browser_context=context, http_session=http_session,
+    ))
+    try:
+        assert await asyncio.to_thread(started.wait, 1)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert stop_events[0].is_set()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert requested == ["https://linux.do/latest.json"]
+        assert next(cookie["value"] for cookie in await context.cookies() if cookie["name"] == "_t") == "rotated"
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        http_session.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("http_change", ["unchanged", "replace", "delete"])
 async def test_http_sync_preserves_browser_session_and_challenge_cookies(http_change):
     from litefupzl.discourse.http_bypass import create_authenticated_session

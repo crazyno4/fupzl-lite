@@ -1,0 +1,520 @@
+import asyncio
+from datetime import datetime, timezone
+from email.utils import format_datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from litefupzl.oneshot.timings import TopicTimingsTracker, _retry_after_seconds
+
+
+class _Response:
+    def __init__(self, topic_id, *, status=200, retry_after=None, method="POST"):
+        self.url = "https://linux.do/topics/timings"
+        self.status = status
+        self.headers = {} if retry_after is None else {"retry-after": retry_after}
+        self.request = type("Request", (), {})()
+        self.request.url = self.url
+        self.request.method = method
+        self.request.post_data = "" if topic_id is None else f"topic_id={topic_id}&topic_time=1000"
+
+    async def all_headers(self):
+        return self.headers
+
+    async def text(self):
+        return "request rejected"
+
+
+class _Recorder:
+    def __init__(self):
+        self.events = []
+
+    def emit(self, slot, step, status, **kwargs):
+        self.events.append({"slot": slot, "step": step, "status": status, **kwargs})
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    from litefupzl.oneshot import session, timings
+
+    state = SimpleNamespace(now=100.0)
+    fake_time = SimpleNamespace(monotonic=lambda: state.now, time=lambda: 1_000.0)
+    monkeypatch.setattr(timings, "time", fake_time)
+    monkeypatch.setattr(session, "time", fake_time)
+    return state
+
+
+@pytest.mark.parametrize(
+    ("header", "expected"),
+    [("25", 25.0), ("0", 0.0), (" 7 ", 7.0), (None, 65.0), ("invalid", 65.0), ("-1", 65.0), ("9" * 400, float("inf"))],
+)
+def test_retry_after_seconds_honors_delta_and_defaults(header, expected):
+    assert _retry_after_seconds(header) == expected
+
+
+def test_retry_after_seconds_honors_http_date():
+    header = format_datetime(datetime.fromtimestamp(1_070, tz=timezone.utc), usegmt=True)
+    assert _retry_after_seconds(header, now=1_000) == 70.0
+    assert _retry_after_seconds(header, now=1_100) == 0.0
+
+
+def _observe(tracker, response):
+    tracker.observe_request(response.request)
+    tracker.observe_response(response)
+
+
+def test_recovery_requires_fresh_same_topic_post_after_cooldown(clock):
+    tracker = TopicTimingsTracker()
+    _observe(tracker, _Response(42))
+    old_response = _Response(42)
+    tracker.observe_request(old_response.request)
+    _observe(tracker, _Response(42, status=429, retry_after="10"))
+
+    assert not tracker.is_confirmed(42)
+    assert not tracker.begin_rate_limit_retry(42)
+    clock.now += 10
+    assert tracker.begin_rate_limit_retry(42)
+    tracker.observe_response(old_response)
+    _observe(tracker, _Response(41))
+    _observe(tracker, _Response(42, method="GET"))
+    assert tracker.has_pending_rate_limit
+    assert tracker.recovered_rate_limit_count == 0
+
+    _observe(tracker, _Response(42))
+    assert tracker.is_confirmed(42)
+    assert not tracker.has_pending_rate_limit
+    assert tracker.response_count == 5
+    assert tracker.success_count == 4
+    assert tracker.rejection_count == tracker.rate_limited_count == tracker.recovered_rate_limit_count == 1
+    assert tracker.unresolved_rejection_count == 0
+
+
+def test_concurrent_rate_limits_extend_wait_and_preserve_each_topic(clock):
+    tracker = TopicTimingsTracker()
+    _observe(tracker, _Response(42, status=429, retry_after="10"))
+    clock.now += 2
+    _observe(tracker, _Response(43, status=429, retry_after="20"))
+    _observe(tracker, _Response(42, status=429, retry_after="5"))
+
+    assert tracker.rate_limit_not_before == 122
+    clock.now = 115
+    assert not tracker.begin_rate_limit_retry(42)
+    clock.now = 122
+    assert tracker.begin_rate_limit_retry(42)
+    _observe(tracker, _Response(42))
+    assert tracker.recovered_rate_limit_count == 2
+    assert tracker.pending_rate_limit_topics == (43,)
+    assert tracker.unresolved_rejection_count == 1
+    assert tracker.begin_rate_limit_retry(43)
+    _observe(tracker, _Response(43))
+    assert tracker.recovered_rate_limit_count == 3
+    assert tracker.rejection_count == 3
+    assert tracker.unresolved_rejection_count == 0
+
+
+def test_repeated_429_invalidates_retry_requests_and_recovery_resets_attempts(clock):
+    tracker = TopicTimingsTracker()
+    for _ in range(3):
+        _observe(tracker, _Response(42, status=429, retry_after="0"))
+        assert tracker.begin_rate_limit_retry(42)
+        pending = _Response(42)
+        tracker.observe_request(pending.request)
+        _observe(tracker, _Response(42, status=429, retry_after="0"))
+        tracker.observe_response(pending)
+        assert tracker.has_pending_rate_limit
+        assert tracker.begin_rate_limit_retry(42)
+        _observe(tracker, _Response(42))
+        assert not tracker.has_pending_rate_limit
+    assert tracker.recovered_rate_limit_count == 6
+
+
+def test_hard_403_survives_429_recovery(clock):
+    tracker = TopicTimingsTracker()
+    _observe(tracker, _Response(42, status=403))
+    _observe(tracker, _Response(42, status=429, retry_after="0"))
+    assert tracker.begin_rate_limit_retry(42)
+    _observe(tracker, _Response(42))
+    assert tracker.rejection_count == 2
+    assert tracker.recovered_rate_limit_count == 1
+    assert tracker.unresolved_rejection_count == 1
+
+
+@pytest.mark.asyncio
+async def test_cooldown_stays_blank_then_reloads_actual_failed_topic(monkeypatch, clock):
+    from litefupzl.oneshot import session
+
+    tracker = TopicTimingsTracker()
+    _observe(tracker, _Response(41, status=429, retry_after="3"))
+    page = SimpleNamespace(url="https://linux.do/t/current/42")
+    navigations = []
+    real_sleep = asyncio.sleep
+
+    async def goto(_page, url):
+        navigations.append(url)
+        page.url = url
+
+    async def cooldown_sleep(seconds):
+        assert page.url == "about:blank"
+        clock.now += seconds
+        await real_sleep(0)
+
+    async def read(_page, url, deadline):
+        assert clock.now >= 103
+        assert url == "https://linux.do/t/failed/41"
+        navigations.append(url)
+        _observe(tracker, _Response(41))
+        return True, None
+
+    monkeypatch.setattr(session, "safe_goto", goto)
+    monkeypatch.setattr(session.asyncio, "sleep", cooldown_sleep)
+    monkeypatch.setattr(session, "_read_topic_before_deadline", read)
+    assert await session._recover_timings_rate_limits(
+        page, tracker, topic_urls={41: "https://linux.do/t/failed/41"}, deadline=200,
+        recorder=_Recorder(), slot_alias="slot-001",
+    )
+    assert navigations == ["about:blank", "https://linux.do/t/failed/41"]
+    assert tracker.recovered_rate_limit_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("topic_id", [None, 99])
+async def test_unknown_rate_limited_topic_stops_without_site_navigation(monkeypatch, clock, topic_id):
+    from litefupzl.oneshot import session
+
+    tracker = TopicTimingsTracker()
+    _observe(tracker, _Response(topic_id, status=429, retry_after="0"))
+    navigations = []
+
+    async def goto(_page, url):
+        navigations.append(url)
+
+    monkeypatch.setattr(session, "safe_goto", goto)
+    assert not await session._recover_timings_rate_limits(
+        object(), tracker, topic_urls={42: "https://linux.do/t/topic/42"}, deadline=200,
+        recorder=_Recorder(), slot_alias="slot-001",
+    )
+    assert navigations == ["about:blank"]
+    assert tracker.unresolved_rejection_count == 1
+
+
+@pytest.mark.asyncio
+async def test_recovery_attempt_limit_leaves_page_blank(monkeypatch, clock):
+    from litefupzl.oneshot import session
+
+    tracker = TopicTimingsTracker()
+    _observe(tracker, _Response(42, status=429, retry_after="0"))
+    page = SimpleNamespace(url="https://linux.do/t/topic/42")
+    attempts = []
+
+    async def goto(_page, url):
+        page.url = url
+
+    async def read(_page, url, deadline):
+        attempts.append(url)
+        page.url = url
+        _observe(tracker, _Response(42, status=429, retry_after="0"))
+        return True, None
+
+    monkeypatch.setattr(session, "safe_goto", goto)
+    monkeypatch.setattr(session, "_read_topic_before_deadline", read)
+    assert not await session._recover_timings_rate_limits(
+        page, tracker, topic_urls={42: "https://linux.do/t/topic/42"}, deadline=200,
+        recorder=_Recorder(), slot_alias="slot-001",
+    )
+    assert len(attempts) == 2
+    assert page.url == "about:blank"
+    assert tracker.unresolved_rejection_count == 3
+
+
+@pytest.mark.asyncio
+async def test_pending_pause_prevents_operation_start(monkeypatch):
+    from litefupzl.oneshot import session
+
+    tracker = TopicTimingsTracker()
+    _observe(tracker, _Response(42, status=429))
+    operations = []
+
+    async def work():
+        operations.append("new-site-request")
+
+    async def goto(_page, url):
+        operations.append(url)
+
+    monkeypatch.setattr(session, "safe_goto", goto)
+    with pytest.raises(session._TimingsRateLimitPause):
+        await session._run_until_timings_rate_limit(work(), tracker, page=object())
+    assert operations == ["about:blank"]
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_diagnostic_is_distinct_from_challenge():
+    from litefupzl.oneshot.logging import PublicRecorder
+    from litefupzl.oneshot.timings import attach_topics_timing_observer
+
+    callbacks = {}
+    page = SimpleNamespace(on=lambda event, callback: callbacks.update({event: callback}))
+    recorder = PublicRecorder("output/test-rate-limit")
+    tracker = TopicTimingsTracker()
+    drain = attach_topics_timing_observer(page, recorder, "slot-001", "chrome", tracker=tracker)
+    response = _Response(42, status=429, retry_after="65")
+    response.request.all_headers = AsyncMock(return_value={"x-csrf-token": "synthetic-secret"})
+    response.text = AsyncMock(return_value="just a moment synthetic-secret")
+
+    callbacks["request"](response.request)
+    callbacks["response"](response)
+    await drain()
+
+    details = [event for event in recorder.timeline if event.step == "topics-timings-failure"]
+    assert details[0].code == "RATE_LIMITED_CSRF_HEADER_PRESENT"
+    response.text.assert_not_awaited()
+    assert tracker.has_pending_rate_limit
+    assert "synthetic-secret" not in repr(recorder.timeline)
+
+
+@pytest.mark.asyncio
+async def test_pause_parks_page_before_cancelled_worker_drains(monkeypatch):
+    from litefupzl.oneshot import session
+
+    tracker = TopicTimingsTracker()
+    events = []
+    page_parked = asyncio.Event()
+
+    async def work():
+        _observe(tracker, _Response(42, status=429))
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await page_parked.wait()
+            events.append("cookie-worker-drained")
+
+    async def goto(_page, url):
+        events.append(url)
+        page_parked.set()
+
+    monkeypatch.setattr(session, "safe_goto", goto)
+    with pytest.raises(session._TimingsRateLimitPause):
+        await asyncio.wait_for(
+            session._run_until_timings_rate_limit(work(), tracker, page=object()), timeout=1,
+        )
+    assert events == ["about:blank", "cookie-worker-drained"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked_phase", ["cookies", "add_cookies"])
+async def test_pause_preserves_cookie_import_after_worker_cancellation(monkeypatch, blocked_phase):
+    from litefupzl.discourse import http_bypass
+    from litefupzl.oneshot import session
+
+    tracker = TopicTimingsTracker()
+    loop = asyncio.get_running_loop()
+    worker_started = asyncio.Event()
+    cookie_sync_started = asyncio.Event()
+    helper_cleanup_started = asyncio.Event()
+    original_gather = asyncio.gather
+    state = SimpleNamespace(
+        cookies=[{"name": "_t", "value": "initial", "domain": "linux.do", "path": "/"}],
+        work_task=None, cookie_reads=0, cookie_sync_completed=False, cancelled_by_second_cancel=False,
+    )
+
+    async def wait_for_cleanup():
+        cookie_sync_started.set()
+        try:
+            await helper_cleanup_started.wait()
+        except asyncio.CancelledError:
+            state.cancelled_by_second_cancel = True
+            raise
+
+    async def cookies():
+        state.cookie_reads += 1
+        if state.cookie_reads == 1:
+            state.work_task = asyncio.current_task()
+        elif blocked_phase == "cookies":
+            await wait_for_cleanup()
+        return [dict(cookie) for cookie in state.cookies]
+
+    async def add_cookies(updates):
+        if blocked_phase == "add_cookies":
+            await wait_for_cleanup()
+        state.cookies = updates
+        state.cookie_sync_completed = True
+
+    def http_work(*, http_session, stop_event):
+        loop.call_soon_threadsafe(worker_started.set)
+        assert stop_event.wait(2)
+        http_session.cookies.jar.set_cookie(http_bypass._http_cookie_from_browser(
+            {"name": "_t", "value": "rotated", "domain": "linux.do", "path": "/"},
+        ))
+
+    async def reject_timings():
+        await worker_started.wait()
+        _observe(tracker, _Response(42, status=429))
+
+    async def goto(_page, url):
+        assert url == "about:blank"
+        await cookie_sync_started.wait()
+
+    def gather(*tasks, **kwargs):
+        if state.work_task in tasks:
+            helper_cleanup_started.set()
+        return original_gather(*tasks, **kwargs)
+
+    monkeypatch.setattr(session, "safe_goto", goto)
+    monkeypatch.setattr(session.asyncio, "gather", gather)
+    context = SimpleNamespace(cookies=cookies, add_cookies=add_cookies)
+    http_session = http_bypass.create_authenticated_session(state.cookies)
+    rejection = asyncio.create_task(reject_timings())
+    try:
+        with pytest.raises(session._TimingsRateLimitPause):
+            await asyncio.wait_for(session._run_until_timings_rate_limit(
+                session._run_http_with_cookie_sync(
+                    context, http_session, http_work, cooperative_cancel=True,
+                ),
+                tracker,
+                page=object(),
+            ), timeout=3)
+        await rejection
+        assert cookie_sync_started.is_set()
+        assert state.cookie_sync_completed
+        assert not state.cancelled_by_second_cancel
+        assert state.cookies[0]["value"] == "rotated"
+    finally:
+        rejection.cancel()
+        await original_gather(rejection, return_exceptions=True)
+        http_session.close()
+
+
+@pytest.fixture
+def slot_runtime(monkeypatch, clock):
+    from litefupzl.discourse.models import Topic
+    from litefupzl.oneshot import session
+    from litefupzl.oneshot.models import SlotConfig
+
+    callbacks = {}
+    page = SimpleNamespace(url="about:blank")
+    page.on = lambda event, callback: callbacks.update({event: callback})
+    page.remove_listener = lambda event, callback: callbacks.pop(event, None)
+    context = SimpleNamespace(close=AsyncMock())
+    state = SimpleNamespace(
+        page=page, context=context, now=clock, navigations=[], response_batches=[(429,)],
+        retry_after="65", waited=0, cancel_during_backoff=False, finalized_result=None,
+    )
+    config = SimpleNamespace(
+        browser_name="chrome", cookie_refresh_enabled=True, mutual_like_users=[],
+        new_topic_target_per_run=1, duration_minutes=10,
+    )
+    slot = SlotConfig(slot_index=1, slot_alias="slot-001", cookie="_t=synthetic", duration_minutes=10)
+    topic = Topic(
+        id=42, title="redacted", slug="topic", url="https://linux.do/t/topic/42", unread_posts=1,
+        unseen=True, closed=False, archived=False, tags=[], category_id=1,
+    )
+    monkeypatch.setattr(session, "_create_browser_context", AsyncMock(return_value=(
+        SimpleNamespace(stop=AsyncMock()), context, page, SimpleNamespace(close=AsyncMock()),
+    )))
+    monkeypatch.setattr(session, "_prewarm_and_replace_login_page", AsyncMock(return_value=(page, True)))
+    monkeypatch.setattr(session, "_get_browser_user_agent", AsyncMock(return_value="test-agent"))
+    monkeypatch.setattr(session, "_ensure_logged_in", AsyncMock(return_value="ok"))
+    monkeypatch.setattr(session, "_extract_username", AsyncMock(return_value="redacted-user"))
+    monkeypatch.setattr(session, "_probe_security_preferences_via_browser", AsyncMock(return_value="ok"))
+    monkeypatch.setattr(session, "_probe_security_preferences_device_list_via_browser", AsyncMock(return_value="ok"))
+    monkeypatch.setattr(session, "create_authenticated_session", lambda *args, **kwargs: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(session, "get_user_info_via_http", lambda *args, **kwargs: SimpleNamespace(suspended_till=None, silenced_till=None))
+    monkeypatch.setattr(session, "_build_topic_queue", AsyncMock(side_effect=[[topic], []]))
+    monkeypatch.setattr(session, "random_delay", AsyncMock())
+    monkeypatch.setattr(session, "_read_topic_to_bottom", AsyncMock(return_value=(True, None)))
+
+    async def http_call(_context, _http_session, function, *args, **kwargs):
+        return function(*args, **kwargs)
+
+    async def goto(_page, url):
+        state.navigations.append(url)
+        page.url = url
+        if url == "about:blank":
+            return
+        statuses = state.response_batches.pop(0) if state.response_batches else (200,)
+        for status in statuses:
+            response = _Response(42, status=status, retry_after=state.retry_after)
+            callbacks["request"](response.request)
+            callbacks["response"](response)
+
+    real_sleep = asyncio.sleep
+
+    async def sleep(seconds, result=None):
+        if seconds > 0:
+            assert page.url == "about:blank"
+            if state.cancel_during_backoff:
+                raise asyncio.CancelledError
+            state.waited += seconds
+            clock.now += seconds
+        await real_sleep(0)
+        return result
+
+    async def finalize(_context, _slot, _config, result, _recorder):
+        state.finalized_result = result
+        result.cookie_refresh_ok = True
+        return True
+
+    monkeypatch.setattr(session, "_run_http_with_cookie_sync", http_call)
+    monkeypatch.setattr(session, "safe_goto", goto)
+    monkeypatch.setattr(session.asyncio, "sleep", sleep)
+    monkeypatch.setattr(session, "_finalize_cookie_refresh", finalize)
+    state.slot = slot
+    state.config = config
+    return state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hard_403", [False, True])
+async def test_slot_recovers_real_429_but_preserves_hard_failure(slot_runtime, hard_403):
+    from litefupzl.oneshot import session
+
+    state = slot_runtime
+    if hard_403:
+        state.response_batches = [(403, 429)]
+    result = await session.run_slot_session(state.slot, state.config, _Recorder())
+
+    assert state.waited >= 65
+    assert result.timings_rate_limited_count == result.timings_recovered_rate_limit_count == 1
+    assert result.timings_rejection_count == (2 if hard_403 else 1)
+    assert result.timings_unresolved_rejection_count == int(hard_403)
+    assert result.read_ok is (not hard_403)
+    assert result.read_same_context_ok is (not hard_403)
+    assert result.new_topics_confirmed == 1
+    assert result.cookie_refresh_ok
+    assert ("TIMINGS_REJECTED" in result.warning_codes) is hard_403
+    state.context.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry_after", ["65", "9" * 400])
+async def test_insufficient_slot_budget_preserves_failure_and_finalizes_cookie(slot_runtime, retry_after):
+    from litefupzl.oneshot import session
+
+    state = slot_runtime
+    state.slot.duration_minutes = 1
+    state.retry_after = retry_after
+    result = await session.run_slot_session(state.slot, state.config, _Recorder())
+
+    assert state.waited == 0
+    assert state.page.url == "about:blank"
+    assert state.navigations.count("https://linux.do/t/topic/42") == 1
+    assert result.timings_recovered_rate_limit_count == 0
+    assert result.timings_unresolved_rejection_count == 1
+    assert result.read_ok is False
+    assert result.cookie_refresh_ok
+    state.context.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_cooldown_still_finalizes_cookie_and_closes_browser(slot_runtime):
+    from litefupzl.oneshot import session
+
+    state = slot_runtime
+    state.cancel_during_backoff = True
+    with pytest.raises(asyncio.CancelledError):
+        await session.run_slot_session(state.slot, state.config, _Recorder())
+
+    assert state.page.url == "about:blank"
+    assert state.finalized_result.cookie_refresh_ok
+    assert state.finalized_result.timings_unresolved_rejection_count == 1
+    state.context.close.assert_awaited_once()

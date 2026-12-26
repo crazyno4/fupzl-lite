@@ -20,6 +20,7 @@ class WarningCode(StrEnum):
     CF_BLOCKED = "CF_BLOCKED"
     READ_FAILED = "READ_FAILED"
     TIMINGS_REJECTED = "TIMINGS_REJECTED"
+    TIMINGS_RATE_LIMITED = "TIMINGS_RATE_LIMITED"
     USER_INFO_UNAVAILABLE = "USER_INFO_UNAVAILABLE"
     TOPIC_FETCH_FAILED = "TOPIC_FETCH_FAILED"
     NEW_TOPIC_POOL_EXHAUSTED = "NEW_TOPIC_POOL_EXHAUSTED"
@@ -89,6 +90,9 @@ class SlotResult:
     timings_response_count: int = 0
     timings_success_count: int = 0
     timings_rejection_count: int = 0
+    timings_rate_limited_count: int = 0
+    timings_recovered_rate_limit_count: int = 0
+    timings_unresolved_rejection_count: int | None = None
     mutual_like_enabled: bool = False
     mutual_like_target_count: int = 0
     mutual_like_liked_count: int = 0

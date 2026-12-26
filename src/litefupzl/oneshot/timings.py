@@ -3,12 +3,44 @@
 from __future__ import annotations
 
 import asyncio
+import math
+import time
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qs, urlsplit
 
 from litefupzl.oneshot.logging import PublicRecorder
 
 TIMINGS_URL_CATEGORY = "/topics/timings"
+_RATE_LIMIT_DEFAULT_WAIT_SECONDS = 65.0
+_RATE_LIMIT_MAX_CONSECUTIVE_RETRIES = 2
+
+
+def _retry_after_seconds(value: str | None, *, now: float | None = None) -> float:
+    """Honor Retry-After delta seconds and HTTP dates without shortening waits."""
+    text = str(value or "").strip()
+    if text.isascii() and text.isdigit():
+        try:
+            return float(text)
+        except (ValueError, OverflowError):
+            return math.inf
+    try:
+        instant = parsedate_to_datetime(text)
+        if instant.tzinfo is None:
+            instant = instant.replace(tzinfo=timezone.utc)
+        return max(0.0, instant.timestamp() - (time.time() if now is None else now))
+    except (TypeError, ValueError, OverflowError):
+        return _RATE_LIMIT_DEFAULT_WAIT_SECONDS
+
+
+@dataclass
+class _RateLimitState:
+    count: int
+    not_before: float
+    attempts: int = 0
+    first_retry_request: int | None = None
 
 
 def _is_topics_timing_response(response) -> bool:
@@ -45,27 +77,105 @@ class TopicTimingsTracker:
         self.response_count = 0
         self.success_count = 0
         self.rejection_count = 0
+        self.rate_limited_count = 0
+        self.recovered_rate_limit_count = 0
+        self._rate_limits: dict[int | None, _RateLimitState] = {}
+        self._rate_limit_event = asyncio.Event()
+        self._request_sequence = 0
+        self._requests: dict[object, int] = {}
+
+    @property
+    def has_pending_rate_limit(self) -> bool:
+        return bool(self._rate_limits)
+
+    @property
+    def rate_limit_pause_requested(self) -> bool:
+        return self._rate_limit_event.is_set()
+
+    @property
+    def pending_rate_limit_topics(self) -> tuple[int | None, ...]:
+        return tuple(self._rate_limits)
+
+    @property
+    def rate_limit_not_before(self) -> float:
+        return max((state.not_before for state in self._rate_limits.values()), default=0.0)
+
+    @property
+    def unresolved_rejection_count(self) -> int:
+        return self.rejection_count - self.recovered_rate_limit_count
+
+    def observe_request(self, request) -> None:
+        if getattr(request, "method", None) != "POST":
+            return
+        address = urlsplit(request.url)
+        if address.hostname == "linux.do" and address.path == TIMINGS_URL_CATEGORY:
+            self._request_sequence += 1
+            self._requests[request] = self._request_sequence
+
+    def forget_request(self, request) -> None:
+        self._requests.pop(request, None)
+
+    def begin_rate_limit_retry(self, topic_id: int) -> bool:
+        state = self._rate_limits.get(topic_id)
+        if state is None or time.monotonic() < self.rate_limit_not_before:
+            return False
+        if state.attempts >= _RATE_LIMIT_MAX_CONSECUTIVE_RETRIES:
+            return False
+        state.attempts += 1
+        state.first_retry_request = self._request_sequence + 1
+        self._rate_limit_event.clear()
+        return True
+
+    async def wait_for_rate_limit(self) -> None:
+        await self._rate_limit_event.wait()
 
     def prepare(self, topic_id: int) -> None:
         self._events.setdefault(topic_id, asyncio.Event())
 
     def is_confirmed(self, topic_id: int) -> bool:
-        return topic_id in self._confirmed_topic_ids
+        return topic_id in self._confirmed_topic_ids and topic_id not in self._rate_limits
 
     def observe_response(self, response) -> None:
         try:
             if not _is_topics_timing_response(response):
                 return
             status = int(response.status)
+            sequence = self._requests.pop(response.request, None)
+            topic_id = _topic_id_from_response(response)
             self.response_count += 1
             if status >= 400:
                 self.rejection_count += 1
+            if status == 429:
+                self.rate_limited_count += 1
+                headers = getattr(response, "headers", {})
+                retry_after = headers.get("retry-after") if isinstance(headers, dict) else None
+                not_before = time.monotonic() + _retry_after_seconds(retry_after)
+                state = self._rate_limits.get(topic_id)
+                if state is None:
+                    self._rate_limits[topic_id] = _RateLimitState(count=1, not_before=not_before)
+                else:
+                    state.count += 1
+                    state.not_before = max(state.not_before, not_before)
+                    state.first_retry_request = None
+                if topic_id in self._events:
+                    self._events[topic_id].clear()
+                self._rate_limit_event.set()
             if status != 200:
                 return
             self.success_count += 1
-            topic_id = _topic_id_from_response(response)
             if topic_id is None:
                 return
+            state = self._rate_limits.get(topic_id)
+            if state is not None:
+                if (
+                    state.first_retry_request is None
+                    or sequence is None
+                    or sequence < state.first_retry_request
+                    or time.monotonic() < state.not_before
+                ):
+                    return
+                self.recovered_rate_limit_count += state.count
+                del self._rate_limits[topic_id]
             self._confirmed_topic_ids.add(topic_id)
             event = self._events.get(topic_id)
             if event is not None:
@@ -74,7 +184,7 @@ class TopicTimingsTracker:
             return
 
     async def wait_for_confirmation(self, topic_id: int, *, timeout_seconds: float) -> bool:
-        if topic_id in self._confirmed_topic_ids:
+        if self.is_confirmed(topic_id):
             return True
         if timeout_seconds <= 0:
             return False
@@ -83,7 +193,7 @@ class TopicTimingsTracker:
             await asyncio.wait_for(event.wait(), timeout=timeout_seconds)
         except TimeoutError:
             return False
-        return topic_id in self._confirmed_topic_ids
+        return self.is_confirmed(topic_id)
 
 
 def _topic_id_from_response(response) -> int | None:
@@ -139,8 +249,11 @@ def attach_topics_timing_observer(
     async def record_failure(response) -> None:
         try:
             headers = {name.lower(): value for name, value in (await response.all_headers()).items()}
-            body = await response.text()
-            reason = _timings_failure_reason(headers, body)
+            if response.status == 429:
+                reason = "RATE_LIMITED"
+            else:
+                body = await response.text()
+                reason = _timings_failure_reason(headers, body)
             request_headers = await response.request.all_headers()
             csrf_present = any(name.lower() == "x-csrf-token" and value for name, value in request_headers.items())
             code = f"{reason}_CSRF_HEADER_{'PRESENT' if csrf_present else 'MISSING'}"
@@ -177,6 +290,9 @@ def attach_topics_timing_observer(
     async def drain_observations() -> None:
         try:
             page.remove_listener("response", on_response)
+            if tracker is not None:
+                page.remove_listener("request", tracker.observe_request)
+                page.remove_listener("requestfailed", tracker.forget_request)
         except Exception:
             pass
         if pending:
@@ -187,4 +303,7 @@ def attach_topics_timing_observer(
 
     setattr(page, "_litefupzl_drain_timings_observations", drain_observations)
     page.on("response", on_response)
+    if tracker is not None:
+        page.on("request", tracker.observe_request)
+        page.on("requestfailed", tracker.forget_request)
     return drain_observations

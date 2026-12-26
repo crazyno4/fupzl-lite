@@ -317,3 +317,22 @@ def test_run_summary_without_slots_is_runtime_error():
     tally_run_result(result)
 
     assert result.final_status == "runtime_error"
+
+
+@pytest.mark.parametrize(("unresolved", "expected"), [(0, "success"), (1, "runtime_error"), (None, "runtime_error")])
+def test_run_summary_distinguishes_recovered_rate_limit_from_historical_rejections(unresolved, expected):
+    from litefupzl.oneshot.logging import tally_run_result
+    from litefupzl.oneshot.models import RunResult, SlotResult, SlotStatus
+
+    slot = SlotResult(
+        slot_index=1, slot_alias="slot-001", started_at="2026-12-26T00:00:00+00:00",
+        status=SlotStatus.WARNING, login_ok=True, read_ok=True, timings_success_count=1,
+        timings_rejection_count=1, timings_rate_limited_count=1,
+        timings_recovered_rate_limit_count=int(unresolved == 0),
+        timings_unresolved_rejection_count=unresolved, warning_codes=["TIMINGS_RATE_LIMITED"],
+    )
+    result = RunResult(started_at=slot.started_at, slot_results=[slot])
+
+    tally_run_result(result)
+
+    assert result.final_status == expected

@@ -272,7 +272,14 @@ def test_build_report_drops_malicious_and_identity_fields(tmp_path):
     assert built["slots"][0]["cookie_refresh_state"] == "unchanged"
     assert built["slots"][0]["warning_count"] == 2
     assert built["slots"][0]["device_proof_ok"] is True
-    assert built["slots"][0]["timings"] == {"responses": 10, "successful": 0, "rejected": 10}
+    assert built["slots"][0]["timings"] == {
+        "responses": 10,
+        "successful": 0,
+        "rejected": 10,
+        "rate_limited": 0,
+        "rate_limit_recovered": 0,
+        "unresolved_rejections": 10,
+    }
     assert built["slots"][0]["status"] == "unknown"
     assert built["summary"]["final_status"] == "unknown"
     assert built["watchdog"]["phase"] == "unknown"
@@ -295,6 +302,30 @@ def test_missing_sources_still_build_unavailable_reports(tmp_path):
     assert paths.json_path.is_file()
     assert paths.markdown_path.is_file()
     assert paths.json_path.parent != input_dir
+
+
+def test_report_retains_rate_limit_recovery_counts():
+    slot = report._safe_slot(
+        {
+            "slot_index": 1,
+            "timings_response_count": 10,
+            "timings_success_count": 7,
+            "timings_rejection_count": 3,
+            "timings_rate_limited_count": 2,
+            "timings_recovered_rate_limit_count": 2,
+            "timings_unresolved_rejection_count": 1,
+        },
+        {},
+    )
+
+    assert slot["timings"] == {
+        "responses": 10,
+        "successful": 7,
+        "rejected": 3,
+        "rate_limited": 2,
+        "rate_limit_recovered": 2,
+        "unresolved_rejections": 1,
+    }
 
 
 def test_report_keeps_bounded_login_diagnostics_without_sensitive_values(tmp_path):

@@ -4,6 +4,51 @@ from datetime import datetime, timedelta, timezone
 
 from litefupzl.discourse.http_bypass import PostActionResult
 
+
+def test_cancelled_candidate_collection_stops_before_next_page_and_action_filter(monkeypatch):
+    from threading import Event
+
+    from litefupzl.actions import mutual_like
+
+    stop_event = Event()
+    requested = []
+    now = datetime(2026, 5, 28, tzinfo=timezone.utc)
+
+    def fetch(*args, action_filter, offset, **kwargs):
+        requested.append((action_filter, offset))
+        stop_event.set()
+        return [
+            {"post_id": index, "topic_id": 42, "created_at": now.isoformat()}
+            for index in range(mutual_like._PAGE_SIZE)
+        ]
+
+    monkeypatch.setattr(mutual_like, "fetch_user_actions_via_http", fetch)
+    result = mutual_like.run_mutual_like_pass(
+        [], "https://linux.do", ["redacted"], actor_username="reader", slot_alias="slot-001",
+        now=now, stop_event=stop_event,
+    )
+
+    assert requested == [(mutual_like.USER_ACTION_FILTER_REPLIES, 0)]
+    assert result.liked_count == 0
+
+
+def test_candidate_collection_already_cancelled_sends_no_request(monkeypatch):
+    from threading import Event
+    from unittest.mock import Mock
+
+    from litefupzl.actions import mutual_like
+
+    stop_event = Event()
+    stop_event.set()
+    fetch = Mock()
+    monkeypatch.setattr(mutual_like, "fetch_user_actions_via_http", fetch)
+
+    assert mutual_like.collect_candidates_for_target(
+        [], "https://linux.do", "redacted", target_alias="target-001", stop_event=stop_event,
+    ) == []
+    fetch.assert_not_called()
+
+
 def test_quota_math_per_slot():
     from litefupzl.actions.mutual_like import per_target_quota
 

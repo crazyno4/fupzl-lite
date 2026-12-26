@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from http.cookies import SimpleCookie
 from http.cookiejar import Cookie
+from threading import Event
 from urllib.parse import quote, urlencode, urlsplit
 
 from curl_cffi import requests
@@ -839,6 +840,7 @@ def get_latest_topics_pages_via_http(
     minimum_unseen_topics: int = 0,
     user_agent: str | None = None,
     http_session: requests.Session | None = None,
+    stop_event: Event | None = None,
 ) -> list[Topic]:
     """Fetch, deduplicate, and optionally extend latest-topic pages."""
     initial_pages = max(1, int(pages))
@@ -847,6 +849,8 @@ def get_latest_topics_pages_via_http(
     topics_by_id: dict[int, Topic] = {}
 
     for page in range(page_limit):
+        if stop_event is not None and stop_event.is_set():
+            break
         url = f"{base_url}/latest.json" if page == 0 else f"{base_url}/latest.json?page={page}"
         try:
             data = fetch_json(

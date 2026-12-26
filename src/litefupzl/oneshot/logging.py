@@ -167,7 +167,11 @@ def tally_run_result(run_result: RunResult) -> None:
     required_step_failed = any(
         WarningCode.COOKIE_REFRESH_FAILED.value in slot.warning_codes
         or WarningCode.TIMINGS_REJECTED.value in slot.warning_codes
-        or slot.timings_rejection_count > 0
+        or (
+            slot.timings_rejection_count
+            if slot.timings_unresolved_rejection_count is None
+            else slot.timings_unresolved_rejection_count
+        ) > 0
         or (WarningCode.TOPIC_FETCH_FAILED.value in slot.warning_codes and not slot.read_ok)
         for slot in run_result.slot_results
     )
