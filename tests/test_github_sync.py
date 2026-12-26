@@ -1,4 +1,6 @@
+import asyncio
 import json
+from threading import Event
 from unittest.mock import Mock
 
 import pytest
@@ -14,6 +16,63 @@ class _CookieContext:
             {"name": "_t", "value": self.token, "domain": "linux.do", "path": "/"},
             {"name": "cf_clearance", "value": "volatile", "domain": "linux.do", "path": "/"},
         ]
+
+
+def test_secret_transport_has_a_finite_default_timeout(monkeypatch):
+    from litefupzl.oneshot import github_sync
+
+    request = object()
+    open_request = Mock()
+    monkeypatch.setattr(github_sync._URL_OPENER, "open", open_request)
+
+    assert github_sync._open_request(request) is open_request.return_value
+
+    open_request.assert_called_once_with(request, timeout=20)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("write_fails", [False, True])
+async def test_cancelled_secret_write_settles_worker_and_memory_before_propagating(monkeypatch, write_fails):
+    from litefupzl.oneshot import github_sync
+
+    started = Event()
+    release = Event()
+    finished = Event()
+    writes = []
+    cookies = ["_t=old-token", "_t=second-token"]
+
+    def write(**kwargs):
+        started.set()
+        try:
+            assert release.wait(2)
+            if write_fails:
+                raise github_sync.CookieRefreshError("COOKIE_REFRESH_HTTP_403")
+            writes.append(json.loads(kwargs["secret_value"]))
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(github_sync, "update_repository_secret", write)
+    task = asyncio.create_task(github_sync.refresh_slot_cookie_secret_from_context(
+        _CookieContext(), original_cookie_string=cookies[0], cookie_strings=cookies, slot_index=1,
+        admin_token="redacted", repository="owner/repo", base_url="https://linux.do",
+    ))
+    try:
+        assert await asyncio.to_thread(started.wait, 1)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=1)
+        assert finished.is_set()
+        assert cookies == (["_t=old-token", "_t=second-token"] if write_fails else ["_t=new-token", "_t=second-token"])
+        assert writes == ([] if write_fails else [["_t=new-token", "_t=second-token"]])
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 def test_authenticated_secret_transport_rejects_redirects():

@@ -34,7 +34,7 @@ _URL_OPENER = build_opener(_RejectRedirect())
 
 
 def _open_request(request):
-    return _URL_OPENER.open(request)
+    return _URL_OPENER.open(request, timeout=20)
 
 
 def _cookie_string_equivalent(left: str, right: str) -> bool:
@@ -186,18 +186,36 @@ async def refresh_slot_cookie_secret_from_context(
 
         updated_cookie_strings = list(cookie_strings)
         updated_cookie_strings[slot_index - 1] = refreshed_cookie_string
-        await asyncio.to_thread(
-            update_repository_secret,
-            admin_token=admin_token,
-            repository=repository,
-            secret_name=secret_name,
-            secret_value=json.dumps(updated_cookie_strings),
-            api_url=api_url,
+        worker = asyncio.create_task(
+            asyncio.to_thread(
+                update_repository_secret,
+                admin_token=admin_token,
+                repository=repository,
+                secret_name=secret_name,
+                secret_value=json.dumps(updated_cookie_strings),
+                api_url=api_url,
+            )
         )
+        cancelled_error = None
+        while not worker.done():
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError as exc:
+                cancelled_error = exc
+            except Exception:
+                break
+        try:
+            worker.result()
+        except Exception as exc:
+            if cancelled_error is not None:
+                raise cancelled_error from exc
+            raise
         # Slots execute sequentially. Keep the in-memory source list in sync so
         # a later slot cannot overwrite an earlier slot's refreshed token with
         # the stale value captured at workflow startup.
         cookie_strings[slot_index - 1] = refreshed_cookie_string
+        if cancelled_error is not None:
+            raise cancelled_error
         return True
     except CookieRefreshError:
         raise

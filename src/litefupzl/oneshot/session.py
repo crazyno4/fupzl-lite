@@ -66,6 +66,8 @@ _ONESHOT_BROWSER_SESSION_PROBE_TIMEOUT_SECONDS = 12
 _ONESHOT_TOPIC_TIMINGS_CONFIRM_TIMEOUT_SECONDS = 5
 _ONESHOT_TIMINGS_SETTLE_TIMEOUT_SECONDS = 5.0
 _ONESHOT_TIMINGS_STOP_TIMEOUT_SECONDS = 1.0
+_ONESHOT_TIMINGS_SHUTDOWN_TIMEOUT_SECONDS = 40.0
+_ONESHOT_COOKIE_FINALIZE_TIMEOUT_SECONDS = 90.0
 _ONESHOT_VOLATILE_COOKIE_NAMES = {"_forum_session", "cf_clearance"}
 _LOGIN_PROBE_PHASES = {
     "bootstrap", "bootstrap-cf-retry", "bootstrap-rate-limit", "rate-limit-cf-retry",
@@ -950,70 +952,110 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
             recorder.emit(slot.slot_alias, "slot", "failed", level="error", code="RUNTIME_ERROR")
         return _finish_result(result)
     finally:
-        timings_stopped = True
-        if timings_tracker is not None and main_page is not None:
-            timings_stopped = await _stop_timings_before_cookie_refresh(main_page, timings_tracker)
-        if json_page is not None:
+        async def finalize_slot() -> None:
+            timings_stopped = True
+            if timings_tracker is not None and main_page is not None:
+                try:
+                    timings_stopped = await asyncio.wait_for(
+                        _stop_timings_before_cookie_refresh(main_page, timings_tracker),
+                        timeout=_ONESHOT_TIMINGS_SHUTDOWN_TIMEOUT_SECONDS,
+                    )
+                except Exception:
+                    timings_stopped = False
+            if json_page is not None:
+                try:
+                    await asyncio.wait_for(json_page.close(), timeout=10)
+                except Exception:
+                    timings_stopped = False
+            if context is not None and result.login_ok:
+                if not timings_stopped:
+                    # A keepalive request can rotate cookies after its source
+                    # page closes. Preserve the existing Secret while the
+                    # browser's final authenticated state remains unsettled.
+                    result.cookie_refresh_ok = False
+                    result.warning_codes.append(WarningCode.COOKIE_STATE_UNCERTAIN.value)
+                    _mark_cookie_refresh_failure(result)
+                    recorder.emit(
+                        slot.slot_alias, "cookie-refresh", "warning", level="warning",
+                        code="COOKIE_REFRESH_STATE_UNCERTAIN",
+                    )
+                else:
+                    try:
+                        await asyncio.wait_for(
+                            _finalize_cookie_refresh(context, slot, config, result, recorder),
+                            timeout=_ONESHOT_COOKIE_FINALIZE_TIMEOUT_SECONDS,
+                        )
+                    except TimeoutError:
+                        _mark_cookie_refresh_failure(result)
+                        recorder.emit(
+                            slot.slot_alias, "cookie-refresh", "warning", level="warning",
+                            code="COOKIE_REFRESH_FINALIZE_TIMEOUT",
+                        )
+            if http_session is not None:
+                try:
+                    http_session.close()
+                except Exception:
+                    pass
+            if context is not None:
+                try:
+                    await asyncio.wait_for(context.close(), timeout=10)
+                except Exception:
+                    timings_stopped = False
+            if pw is not None:
+                try:
+                    await asyncio.wait_for(pw.stop(), timeout=10)
+                except Exception:
+                    pass
+            # Retain network listeners through the final cookie write and context
+            # close. A response arriving in either operation still belongs to this
+            # run, even when earlier POSTs had already returned HTTP 200.
+            if drain_timings_observations is not None:
+                await drain_timings_observations()
+            if timings_tracker is not None:
+                result.timings_response_count = timings_tracker.response_count
+                result.timings_success_count = timings_tracker.success_count
+                result.timings_rejection_count = timings_tracker.rejection_count
+                result.timings_rate_limited_count = timings_tracker.rate_limited_count
+                result.timings_recovered_rate_limit_count = timings_tracker.recovered_rate_limit_count
+                result.timings_unresolved_rejection_count = timings_tracker.unresolved_rejection_count
+                result.timings_unconfirmed_count = timings_tracker.unconfirmed_count
+                if timings_tracker.rate_limited_count > 0:
+                    result.warning_codes.append(WarningCode.TIMINGS_RATE_LIMITED.value)
+                    if result.status == SlotStatus.SUCCESS:
+                        result.status = SlotStatus.WARNING
+                if timings_tracker.unconfirmed_count > 0 or not timings_stopped:
+                    result.read_ok = False
+                    result.read_same_context_ok = False
+                    result.warning_codes.append(WarningCode.TIMINGS_UNCONFIRMED.value)
+                    if result.status == SlotStatus.SUCCESS:
+                        result.status = SlotStatus.WARNING
+                    recorder.emit(
+                        slot.slot_alias, "topics-timings", "failed", level="error",
+                        code=WarningCode.TIMINGS_UNCONFIRMED.value,
+                    )
+                if timings_tracker.unresolved_rejection_count > 0:
+                    result.read_ok = False
+                    result.read_same_context_ok = False
+                    result.warning_codes.append(WarningCode.TIMINGS_REJECTED.value)
+                    if result.status == SlotStatus.SUCCESS:
+                        result.status = SlotStatus.WARNING
+                    recorder.emit(
+                        slot.slot_alias, "topics-timings", "failed", level="error",
+                        code=WarningCode.TIMINGS_REJECTED.value,
+                    )
+            shutil.rmtree(temp_profile, ignore_errors=True)
+            _finish_result(result)
+
+        cleanup = asyncio.create_task(finalize_slot())
+        cancelled_error = None
+        while not cleanup.done():
             try:
-                await asyncio.wait_for(json_page.close(), timeout=10)
-            except Exception:
-                timings_stopped = False
-        if context is not None and result.login_ok:
-            await _finalize_cookie_refresh(context, slot, config, result, recorder)
-        if http_session is not None:
-            try:
-                http_session.close()
-            except Exception:
-                pass
-        if context is not None:
-            try:
-                await asyncio.wait_for(context.close(), timeout=10)
-            except Exception:
-                timings_stopped = False
-        if pw is not None:
-            try:
-                await asyncio.wait_for(pw.stop(), timeout=10)
-            except Exception:
-                pass
-        # Retain network listeners through the final cookie write and context
-        # close. A response arriving in either operation still belongs to this
-        # run, even when earlier POSTs had already returned HTTP 200.
-        if drain_timings_observations is not None:
-            await drain_timings_observations()
-        if timings_tracker is not None:
-            result.timings_response_count = timings_tracker.response_count
-            result.timings_success_count = timings_tracker.success_count
-            result.timings_rejection_count = timings_tracker.rejection_count
-            result.timings_rate_limited_count = timings_tracker.rate_limited_count
-            result.timings_recovered_rate_limit_count = timings_tracker.recovered_rate_limit_count
-            result.timings_unresolved_rejection_count = timings_tracker.unresolved_rejection_count
-            result.timings_unconfirmed_count = timings_tracker.unconfirmed_count
-            if timings_tracker.rate_limited_count > 0:
-                result.warning_codes.append(WarningCode.TIMINGS_RATE_LIMITED.value)
-                if result.status == SlotStatus.SUCCESS:
-                    result.status = SlotStatus.WARNING
-            if timings_tracker.unconfirmed_count > 0 or not timings_stopped:
-                result.read_ok = False
-                result.read_same_context_ok = False
-                result.warning_codes.append(WarningCode.TIMINGS_UNCONFIRMED.value)
-                if result.status == SlotStatus.SUCCESS:
-                    result.status = SlotStatus.WARNING
-                recorder.emit(
-                    slot.slot_alias, "topics-timings", "failed", level="error",
-                    code=WarningCode.TIMINGS_UNCONFIRMED.value,
-                )
-            if timings_tracker.unresolved_rejection_count > 0:
-                result.read_ok = False
-                result.read_same_context_ok = False
-                result.warning_codes.append(WarningCode.TIMINGS_REJECTED.value)
-                if result.status == SlotStatus.SUCCESS:
-                    result.status = SlotStatus.WARNING
-                recorder.emit(
-                    slot.slot_alias, "topics-timings", "failed", level="error",
-                    code=WarningCode.TIMINGS_REJECTED.value,
-                )
-        shutil.rmtree(temp_profile, ignore_errors=True)
-        _finish_result(result)
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError as exc:
+                cancelled_error = exc
+        cleanup.result()
+        if cancelled_error is not None:
+            raise cancelled_error
 
 
 async def _create_browser_context(*, temp_profile: Path, config):
