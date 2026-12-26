@@ -1,5 +1,6 @@
 import json
 import sys
+import threading
 import time
 
 import pytest
@@ -14,15 +15,40 @@ def _command(*lines: str, sleep_seconds: float = 0.0, exit_code: int = 0) -> lis
     return [sys.executable, "-c", ";".join(source)]
 
 
-def test_watchdog_terminates_descendants_on_timeout(tmp_path, monkeypatch):
-    from apps.litefupzl.watchdog import run_watchdog
+@pytest.mark.parametrize("termination_delay", [0.0, 0.6])
+def test_watchdog_terminates_descendants_on_timeout(tmp_path, monkeypatch, termination_delay):
+    from apps.litefupzl import watchdog
 
-    marker = tmp_path / "orphan-process-ran.txt"
+    descendant_ready = tmp_path / "descendant-ready.txt"
+    stop_descendant = tmp_path / "stop-descendant.txt"
+    stream_closed = threading.Event()
+    read_stream = watchdog._reader
+    terminate_process_group = watchdog._terminate_process_group
+
+    def observe_stream_closure(stream, events):
+        read_stream(stream, events)
+        stream_closed.set()
+
+    def terminate_after_delay(process, grace_seconds):
+        time.sleep(termination_delay)
+        return terminate_process_group(process, grace_seconds)
+
+    monkeypatch.setattr(watchdog, "_reader", observe_stream_closure)
+    monkeypatch.setattr(watchdog, "_terminate_process_group", terminate_after_delay)
     child = [
         sys.executable,
         "-c",
-        "import pathlib,sys,time; time.sleep(0.5); pathlib.Path(sys.argv[1]).write_text('alive')",
-        str(marker),
+        "\n".join(
+            [
+                "import pathlib,sys,time",
+                "pathlib.Path(sys.argv[1]).write_text('ready')",
+                "print('slot-001 login-prewarm started', flush=True)",
+                "while not pathlib.Path(sys.argv[2]).exists():",
+                "    time.sleep(0.01)",
+            ]
+        ),
+        str(descendant_ready),
+        str(stop_descendant),
     ]
     parent = [
         sys.executable,
@@ -30,19 +56,24 @@ def test_watchdog_terminates_descendants_on_timeout(tmp_path, monkeypatch):
         f"import subprocess,time; subprocess.Popen({child!r}); print('child-started', flush=True); time.sleep(30)",
     ]
 
-    result = run_watchdog(
-        command=parent,
-        output_dir=tmp_path,
-        startup_seconds=0.15,
-        pre_login_seconds=2,
-        termination_grace_seconds=0.2,
-        poll_seconds=0.01,
-    )
+    try:
+        result = watchdog.run_watchdog(
+            command=parent,
+            output_dir=tmp_path,
+            startup_seconds=3,
+            pre_login_seconds=0.15,
+            termination_grace_seconds=0.2,
+            poll_seconds=0.01,
+        )
 
-    time.sleep(0.7)
-
-    assert result == 124
-    assert marker.exists() is False
+        assert result == 124
+        assert descendant_ready.exists()
+        # The descendant inherits stdout and waits for cleanup below. EOF
+        # proves it exited, regardless of how long tree termination takes.
+        assert stream_closed.wait(timeout=3), "watchdog left a descendant running"
+    finally:
+        stop_descendant.touch()
+        stream_closed.wait(timeout=3)
 
 
 def test_watchdog_returns_child_exit_and_records_synced_phase(tmp_path, monkeypatch):
