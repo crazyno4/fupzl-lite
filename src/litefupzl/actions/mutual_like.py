@@ -8,6 +8,7 @@ artifacts produced by this module.
 from __future__ import annotations
 
 import re
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from threading import Event
@@ -26,6 +27,7 @@ LOOKBACK_DAYS = 30
 _PAGE_SIZE = 30
 _MAX_USER_ACTION_PAGES = 20
 _BLOCKING_STATUS_CODES = {403, 429}
+_MAX_CANDIDATES_INSPECTED_PER_TARGET = 30
 
 
 @dataclass(frozen=True)
@@ -47,6 +49,24 @@ class PostLikeState:
     resolved_post_id: int | None = None
     rate_limited: bool = False
     challenge_blocked: bool = False
+
+
+@dataclass(frozen=True)
+class PreparedMutualLikeCandidate:
+    candidate: MutualLikeCandidate
+    state: PostLikeState
+    artifact_index: int
+
+
+@dataclass
+class MutualLikePreparation:
+    enabled: bool
+    target_count: int = 0
+    quota_per_target: int = 0
+    prepared_candidates: list[PreparedMutualLikeCandidate] = field(default_factory=list)
+    stopped: bool = False
+    warning_code: str | None = None
+    artifacts: list[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -78,6 +98,8 @@ def collect_candidates_for_target(
     user_agent: str | None = None,
     http_session=None,
     stop_event: Event | None = None,
+    request_gate=None,
+    max_candidates: int | None = None,
 ) -> list[MutualLikeCandidate]:
     """Fetch recent replies and topic first-post candidates for one target."""
     reference_now = _as_utc(now or datetime.now(timezone.utc))
@@ -94,6 +116,8 @@ def collect_candidates_for_target(
         for _page in range(_MAX_USER_ACTION_PAGES):
             if stop_event is not None and stop_event.is_set():
                 break
+            if request_gate is not None and not request_gate():
+                break
             actions = fetch_user_actions_via_http(
                 cookies,
                 base_url,
@@ -107,6 +131,7 @@ def collect_candidates_for_target(
                 break
 
             oldest_seen: datetime | None = None
+            reached_candidate_limit = False
             for action in actions:
                 created_at = _parse_action_datetime(action.get("created_at"))
                 if created_at is None:
@@ -146,8 +171,11 @@ def collect_candidates_for_target(
                         topic_slug=str(action.get("slug") or "topic"),
                     )
                 )
+                if max_candidates is not None and len(candidates) >= max_candidates:
+                    reached_candidate_limit = True
+                    break
 
-            if len(actions) < _PAGE_SIZE or (oldest_seen is not None and oldest_seen < cutoff):
+            if reached_candidate_limit or len(actions) < _PAGE_SIZE or (oldest_seen is not None and oldest_seen < cutoff):
                 break
             offset += _PAGE_SIZE
 
@@ -164,6 +192,243 @@ def collect_candidates_for_target(
         )
         for index, candidate in enumerate(candidates, start=1)
     ]
+
+
+def prepare_mutual_like_candidates(
+    cookies: list[dict],
+    base_url: str,
+    target_usernames: list[str],
+    *,
+    actor_username: str | None,
+    slot_alias: str,
+    user_agent: str | None = None,
+    now: datetime | None = None,
+    http_session=None,
+    stop_event: Event | None = None,
+    deadline: float | None = None,
+    request_interval_seconds: float = 0.0,
+    max_candidates_per_target: int = _MAX_CANDIDATES_INSPECTED_PER_TARGET,
+) -> MutualLikePreparation:
+    """Discover and inspect bounded candidates without sending likes.
+
+    The caller can run this phase ahead of the like phase. Requests are kept in
+    one synchronous worker, with an optional interval and deadline between
+    requests, so a browser read loop can continue without an HTTP burst.
+    """
+    usernames = _normalize_usernames(target_usernames)
+    quota = per_target_quota(usernames)
+    preparation = MutualLikePreparation(
+        enabled=bool(usernames),
+        target_count=len(usernames),
+        quota_per_target=quota,
+    )
+    if not usernames or quota <= 0:
+        return preparation
+
+    reference_now = _as_utc(now or datetime.now(timezone.utc))
+    last_request_at: float | None = None
+
+    def request_gate() -> bool:
+        nonlocal last_request_at
+        if stop_event is not None and stop_event.is_set():
+            return False
+        if deadline is not None and time.monotonic() >= deadline:
+            return False
+        if last_request_at is not None and request_interval_seconds > 0:
+            wait_seconds = request_interval_seconds - (time.monotonic() - last_request_at)
+            if wait_seconds > 0:
+                if stop_event is None:
+                    time.sleep(wait_seconds)
+                elif stop_event.wait(wait_seconds):
+                    return False
+                if deadline is not None and time.monotonic() >= deadline:
+                    return False
+        last_request_at = time.monotonic()
+        return True
+
+    for target_index, username in enumerate(usernames, start=1):
+        if stop_event is not None and stop_event.is_set():
+            break
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        if actor_username and username.casefold() == actor_username.casefold():
+            continue
+
+        target_alias = f"target-{target_index:03d}"
+        try:
+            candidates = collect_candidates_for_target(
+                cookies,
+                base_url,
+                username,
+                target_alias=target_alias,
+                now=reference_now,
+                user_agent=user_agent,
+                **({"http_session": http_session} if http_session is not None else {}),
+                **({"stop_event": stop_event} if stop_event is not None else {}),
+                request_gate=request_gate,
+                max_candidates=max_candidates_per_target,
+            )
+        except Exception as exc:
+            status = _status_from_exception(exc)
+            is_challenge = _is_challenge_exception(exc)
+            artifact = {
+                "ts": utc_now_iso(),
+                "slot": slot_alias,
+                "target_alias": target_alias,
+                "candidate_alias": None,
+                "kind": None,
+                "phase": "user_actions",
+                "status_code": status,
+                "skip_reason": "challenge" if is_challenge else "rate_limited" if status == 429 else "blocked" if status == 403 else "fetch_failed",
+                "already_liked": False,
+                "rate_limited": status == 429,
+            }
+            preparation.artifacts.append(artifact)
+            if status in _BLOCKING_STATUS_CODES or is_challenge:
+                preparation.stopped = True
+                preparation.warning_code = "MUTUAL_LIKE_RATE_LIMITED" if status == 429 else "MUTUAL_LIKE_WARNING"
+                artifact["stopped"] = True
+                return preparation
+            preparation.warning_code = preparation.warning_code or "MUTUAL_LIKE_WARNING"
+            continue
+
+        prepared_for_target = 0
+        for candidate in candidates:
+            if prepared_for_target >= quota:
+                break
+            if stop_event is not None and stop_event.is_set():
+                return preparation
+            if deadline is not None and time.monotonic() >= deadline:
+                return preparation
+            if not request_gate():
+                return preparation
+            state = get_post_like_state_via_http(
+                cookies,
+                base_url,
+                topic_id=candidate.topic_id,
+                topic_slug=candidate.topic_slug,
+                post_id=candidate.post_id,
+                kind=candidate.kind,
+                actor_username=actor_username,
+                user_agent=user_agent,
+                **({"http_session": http_session} if http_session is not None else {}),
+            )
+            artifact = _base_artifact(slot_alias, candidate)
+            artifact.update(
+                {
+                    "phase": "topic_detail",
+                    "status_code": state.status_code,
+                    "already_liked": state.already_liked,
+                    "rate_limited": state.rate_limited,
+                }
+            )
+            preparation.artifacts.append(artifact)
+            if state.status_code in _BLOCKING_STATUS_CODES or state.rate_limited or state.challenge_blocked:
+                artifact["skip_reason"] = "challenge" if state.challenge_blocked else "rate_limited" if state.status_code == 429 or state.rate_limited else "blocked"
+                artifact["stopped"] = True
+                preparation.stopped = True
+                preparation.warning_code = "MUTUAL_LIKE_RATE_LIMITED" if artifact["skip_reason"] == "rate_limited" else "MUTUAL_LIKE_WARNING"
+                return preparation
+            if state.already_liked:
+                artifact["skip_reason"] = "already_liked"
+                continue
+            if not state.likeable or (state.resolved_post_id or candidate.post_id) is None:
+                artifact["skip_reason"] = "not_likeable"
+                continue
+            preparation.prepared_candidates.append(
+                PreparedMutualLikeCandidate(
+                    candidate,
+                    state,
+                    len(preparation.artifacts) - 1,
+                )
+            )
+            prepared_for_target += 1
+
+    return preparation
+
+
+def execute_prepared_mutual_likes(
+    cookies: list[dict],
+    base_url: str,
+    preparation: MutualLikePreparation,
+    *,
+    actor_username: str | None,
+    slot_alias: str,
+    user_agent: str | None = None,
+    http_session=None,
+    stop_event: Event | None = None,
+    request_interval_seconds: float = 0.0,
+) -> MutualLikeResult:
+    """Send likes for a completed preparation while respecting its quota."""
+    result = MutualLikeResult(
+        enabled=preparation.enabled,
+        target_count=preparation.target_count,
+        quota_per_target=preparation.quota_per_target,
+        stopped=preparation.stopped,
+        warning_code=preparation.warning_code,
+        artifacts=list(preparation.artifacts),
+    )
+    if preparation.stopped:
+        return result
+
+    liked_by_target: dict[str, int] = {}
+    last_like_at: float | None = None
+    for prepared in preparation.prepared_candidates:
+        if stop_event is not None and stop_event.is_set():
+            result.stopped = True
+            return result
+        if result.liked_count >= MAX_LIKES_PER_SLOT:
+            break
+        candidate = prepared.candidate
+        target_count = liked_by_target.get(candidate.target_alias, 0)
+        if target_count >= preparation.quota_per_target:
+            continue
+        post_id = prepared.state.resolved_post_id or candidate.post_id
+        if post_id is None:
+            continue
+        if last_like_at is not None and request_interval_seconds > 0:
+            wait_seconds = request_interval_seconds - (time.monotonic() - last_like_at)
+            if wait_seconds > 0:
+                if stop_event is None:
+                    time.sleep(wait_seconds)
+                elif stop_event.wait(wait_seconds):
+                    result.stopped = True
+                    return result
+        if stop_event is not None and stop_event.is_set():
+            result.stopped = True
+            return result
+        last_like_at = time.monotonic()
+        topic_url = f"{base_url}/t/{candidate.topic_slug}/{candidate.topic_id}"
+        action_result = like_post_via_post_actions(
+            cookies,
+            post_id=post_id,
+            topic_url=topic_url,
+            user_agent=user_agent,
+            **({"http_session": http_session} if http_session is not None else {}),
+        )
+        artifact = preparation.artifacts[prepared.artifact_index]
+        artifact.update(
+            {
+                "phase": "post_actions",
+                "status_code": action_result.status_code,
+                "already_liked": action_result.already_acted,
+                "rate_limited": action_result.status_code == 429,
+            }
+        )
+        if action_result.ok:
+            artifact["skip_reason"] = "already_liked" if action_result.already_acted else None
+            if not action_result.already_acted:
+                liked_by_target[candidate.target_alias] = target_count + 1
+                result.liked_count += 1
+            continue
+        artifact["skip_reason"] = "rate_limited" if action_result.status_code == 429 else "blocked" if action_result.status_code == 403 else "post_action_failed"
+        if action_result.status_code in _BLOCKING_STATUS_CODES:
+            artifact["stopped"] = True
+            result.stopped = True
+            result.warning_code = "MUTUAL_LIKE_RATE_LIMITED" if action_result.status_code == 429 else "MUTUAL_LIKE_WARNING"
+            del result.artifacts[prepared.artifact_index + 1 :]
+            return result
+    return result
 
 
 def get_post_like_state_via_http(
@@ -239,141 +504,27 @@ def run_mutual_like_pass(
     stop_event: Event | None = None,
 ) -> MutualLikeResult:
     """Run one bounded mutual-like pass for a single slot."""
-    usernames = _normalize_usernames(target_usernames)
-    quota = per_target_quota(usernames)
-    if not usernames or quota <= 0:
-        return MutualLikeResult(enabled=bool(usernames), target_count=len(usernames), quota_per_target=quota)
-
-    reference_now = _as_utc(now or datetime.now(timezone.utc))
-    result = MutualLikeResult(enabled=True, target_count=len(usernames), quota_per_target=quota)
-
-    for target_index, username in enumerate(usernames, start=1):
-        if stop_event is not None and stop_event.is_set():
-            return result
-        if actor_username and username.casefold() == actor_username.casefold():
-            continue
-
-        liked_for_target = 0
-        target_alias = f"target-{target_index:03d}"
-        try:
-            candidates = collect_candidates_for_target(
-                cookies,
-                base_url,
-                username,
-                target_alias=target_alias,
-                now=reference_now,
-                user_agent=user_agent,
-                **({"http_session": http_session} if http_session is not None else {}),
-                **({"stop_event": stop_event} if stop_event is not None else {}),
-            )
-        except Exception as exc:
-            status = _status_from_exception(exc)
-            is_challenge = _is_challenge_exception(exc)
-            artifact = {
-                "ts": utc_now_iso(),
-                "slot": slot_alias,
-                "target_alias": target_alias,
-                "candidate_alias": None,
-                "kind": None,
-                "phase": "user_actions",
-                "status_code": status,
-                "skip_reason": "challenge" if is_challenge else "rate_limited" if status == 429 else "blocked" if status == 403 else "fetch_failed",
-                "already_liked": False,
-                "rate_limited": status == 429,
-            }
-            if status in _BLOCKING_STATUS_CODES or is_challenge:
-                artifact["stopped"] = True
-                result.artifacts.append(artifact)
-                result.stopped = True
-                result.warning_code = "MUTUAL_LIKE_RATE_LIMITED" if status == 429 else "MUTUAL_LIKE_WARNING"
-                return result
-            result.artifacts.append(artifact)
-            result.warning_code = result.warning_code or "MUTUAL_LIKE_WARNING"
-            continue
-
-        for candidate in candidates:
-            if stop_event is not None and stop_event.is_set():
-                return result
-            if liked_for_target >= quota or result.liked_count >= MAX_LIKES_PER_SLOT:
-                break
-
-            artifact = _base_artifact(slot_alias, candidate)
-            state = get_post_like_state_via_http(
-                cookies,
-                base_url,
-                topic_id=candidate.topic_id,
-                topic_slug=candidate.topic_slug,
-                post_id=candidate.post_id,
-                kind=candidate.kind,
-                actor_username=actor_username,
-                user_agent=user_agent,
-                **({"http_session": http_session} if http_session is not None else {}),
-            )
-            artifact.update(
-                {
-                    "phase": "topic_detail",
-                    "status_code": state.status_code,
-                    "already_liked": state.already_liked,
-                    "rate_limited": state.rate_limited,
-                }
-            )
-            post_id = state.resolved_post_id or candidate.post_id
-
-            if state.status_code in _BLOCKING_STATUS_CODES or state.rate_limited or state.challenge_blocked:
-                artifact["skip_reason"] = "challenge" if state.challenge_blocked else "rate_limited" if state.status_code == 429 or state.rate_limited else "blocked"
-                artifact["stopped"] = True
-                result.artifacts.append(artifact)
-                result.stopped = True
-                result.warning_code = "MUTUAL_LIKE_RATE_LIMITED" if artifact["skip_reason"] == "rate_limited" else "MUTUAL_LIKE_WARNING"
-                return result
-            if state.already_liked:
-                artifact["skip_reason"] = "already_liked"
-                result.artifacts.append(artifact)
-                continue
-            if not state.likeable or post_id is None:
-                artifact["skip_reason"] = "not_likeable"
-                result.artifacts.append(artifact)
-                continue
-
-            if stop_event is not None and stop_event.is_set():
-                return result
-            topic_url = f"{base_url}/t/{candidate.topic_slug}/{candidate.topic_id}"
-            action_result = like_post_via_post_actions(
-                cookies,
-                post_id=post_id,
-                topic_url=topic_url,
-                user_agent=user_agent,
-                **({"http_session": http_session} if http_session is not None else {}),
-            )
-            artifact.update(
-                {
-                    "phase": "post_actions",
-                    "status_code": action_result.status_code,
-                    "already_liked": action_result.already_acted,
-                    "rate_limited": action_result.status_code == 429,
-                }
-            )
-            if action_result.ok:
-                if action_result.already_acted:
-                    artifact["skip_reason"] = "already_liked"
-                else:
-                    liked_for_target += 1
-                    result.liked_count += 1
-                result.artifacts.append(artifact)
-                continue
-
-            if action_result.status_code in _BLOCKING_STATUS_CODES:
-                artifact["skip_reason"] = "rate_limited" if action_result.status_code == 429 else "blocked"
-                artifact["stopped"] = True
-                result.artifacts.append(artifact)
-                result.stopped = True
-                result.warning_code = "MUTUAL_LIKE_RATE_LIMITED" if action_result.status_code == 429 else "MUTUAL_LIKE_WARNING"
-                return result
-
-            artifact["skip_reason"] = "post_action_failed"
-            result.artifacts.append(artifact)
-
-    return result
+    preparation = prepare_mutual_like_candidates(
+        cookies,
+        base_url,
+        target_usernames,
+        actor_username=actor_username,
+        slot_alias=slot_alias,
+        user_agent=user_agent,
+        now=now,
+        http_session=http_session,
+        stop_event=stop_event,
+    )
+    return execute_prepared_mutual_likes(
+        cookies,
+        base_url,
+        preparation,
+        actor_username=actor_username,
+        slot_alias=slot_alias,
+        user_agent=user_agent,
+        http_session=http_session,
+        stop_event=stop_event,
+    )
 
 
 def _normalize_usernames(values: list[str]) -> list[str]:

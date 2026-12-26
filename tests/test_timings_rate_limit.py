@@ -794,6 +794,76 @@ async def test_external_cancellation_waits_for_cookie_checkpoint_and_resource_sh
 
 
 @pytest.mark.asyncio
+async def test_mutual_like_prefetch_runs_before_midpoint_and_read_loop_continues(
+    slot_runtime, monkeypatch,
+):
+    from litefupzl.oneshot import session
+    from litefupzl.actions.mutual_like import MutualLikeResult
+
+    state = slot_runtime
+    state.config.mutual_like_users = ["alice"]
+    state.config.duration_minutes = 1.0
+    state.slot.duration_minutes = 1.0
+    state.response_batches = [(200,)]
+    from litefupzl.discourse.models import Topic
+
+    queue_id = [42]
+
+    async def build_queue(*args, **kwargs):
+        current_id = queue_id[0]
+        queue_id[0] += 1
+        return [
+            Topic(
+                id=current_id,
+                title="redacted",
+                slug="topic",
+                url=f"https://linux.do/t/topic/{current_id}",
+                unread_posts=1,
+                unseen=True,
+                closed=False,
+                archived=False,
+                tags=[],
+                category_id=1,
+            )
+        ]
+
+    prefetch_started = []
+    read_count = []
+    events = []
+
+    async def prefetch(**kwargs):
+        events.append("prefetch")
+        prefetch_started.append(session.time.monotonic())
+        from litefupzl.actions.mutual_like import MutualLikePreparation
+
+        return MutualLikePreparation(enabled=True, target_count=1, quota_per_target=1)
+
+    async def execute(**kwargs):
+        events.append("execute")
+        return MutualLikeResult(enabled=True, target_count=1, quota_per_target=1, liked_count=1)
+
+    monkeypatch.setattr(session, "_build_topic_queue", build_queue)
+    monkeypatch.setattr(session, "_prefetch_mutual_like_candidates", prefetch)
+    monkeypatch.setattr(session, "_execute_prefetched_mutual_likes", execute)
+    monkeypatch.setattr(session, "_read_topic_to_bottom", AsyncMock(side_effect=lambda *args, **kwargs: (read_count.append(1) or (True, None))))
+
+    clock_value = [100.0]
+
+    def monotonic():
+        clock_value[0] += 0.02
+        return clock_value[0]
+
+    monkeypatch.setattr(session.time, "monotonic", monotonic)
+    result = await asyncio.wait_for(session.run_slot_session(state.slot, state.config, _Recorder()), timeout=2)
+
+    assert prefetch_started
+    assert prefetch_started[0] < 100.0 + (state.slot.duration_minutes * 60 / 2)
+    assert read_count
+    assert events == ["prefetch", "execute"]
+    assert result.mutual_like_liked_count == 1
+
+
+@pytest.mark.asyncio
 async def test_unsettled_keepalive_never_writes_early_cookie_snapshot(slot_runtime, monkeypatch):
     from litefupzl.oneshot import session
     from litefupzl.oneshot.logging import tally_run_result

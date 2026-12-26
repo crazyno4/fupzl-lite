@@ -384,3 +384,90 @@ def test_mutual_like_artifact_file_contains_only_redacted_aliases(tmp_path):
     assert "123456" not in artifact_text
     assert "654321" not in artifact_text
     assert "sensitive-title" not in artifact_text
+
+
+def test_candidate_prefetch_and_like_execution_are_separate(monkeypatch):
+    from litefupzl.actions import mutual_like
+
+    now = datetime(2026, 5, 28, tzinfo=timezone.utc)
+    candidate = mutual_like.MutualLikeCandidate(
+        target_alias="target-001",
+        candidate_alias="candidate-0001",
+        kind="reply",
+        created_at=now,
+        post_id=10,
+        topic_id=20,
+        topic_slug="topic",
+    )
+    monkeypatch.setattr(mutual_like, "collect_candidates_for_target", lambda *args, **kwargs: [candidate])
+    monkeypatch.setattr(
+        mutual_like,
+        "get_post_like_state_via_http",
+        lambda *args, **kwargs: mutual_like.PostLikeState(
+            already_liked=False,
+            likeable=True,
+            status_code=200,
+            resolved_post_id=10,
+        ),
+    )
+    liked_posts = []
+    monkeypatch.setattr(
+        mutual_like,
+        "like_post_via_post_actions",
+        lambda *args, post_id, **kwargs: (
+            liked_posts.append(post_id)
+            or PostActionResult(ok=True, already_acted=False, status_code=200)
+        ),
+    )
+
+    preparation = mutual_like.prepare_mutual_like_candidates(
+        [{"name": "_t", "value": "redacted"}],
+        "https://linux.do",
+        ["alice"],
+        actor_username="reader",
+        slot_alias="slot-001",
+        now=now,
+    )
+
+    assert liked_posts == []
+    assert len(preparation.prepared_candidates) == 1
+    assert preparation.artifacts[0]["phase"] == "topic_detail"
+
+    result = mutual_like.execute_prepared_mutual_likes(
+        [{"name": "_t", "value": "redacted"}],
+        "https://linux.do",
+        preparation,
+        actor_username="reader",
+        slot_alias="slot-001",
+    )
+
+    assert liked_posts == [10]
+    assert result.liked_count == 1
+    assert result.artifacts[0]["phase"] == "post_actions"
+
+
+def test_candidate_prefetch_honors_deadline_and_does_not_start_likes(monkeypatch):
+    from litefupzl.actions import mutual_like
+
+    from threading import Event
+
+    stop_event = Event()
+    observed = []
+
+    def fetch(*args, **kwargs):
+        observed.append(kwargs["action_filter"])
+        stop_event.set()
+        return [{"post_id": 1, "topic_id": 2, "created_at": "2026-05-28T00:00:00Z"}]
+
+    monkeypatch.setattr(mutual_like, "fetch_user_actions_via_http", fetch)
+    preparation = mutual_like.prepare_mutual_like_candidates(
+        [],
+        "https://linux.do",
+        ["alice", "bob"],
+        actor_username="reader",
+        slot_alias="slot-001",
+        stop_event=stop_event,
+    )
+
+    assert observed == [mutual_like.USER_ACTION_FILTER_REPLIES]
+    assert preparation.prepared_candidates == []

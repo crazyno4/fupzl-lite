@@ -17,7 +17,13 @@ from urllib.parse import quote, urlsplit
 
 from playwright.async_api import async_playwright
 
-from litefupzl.actions.mutual_like import MutualLikeResult, run_mutual_like_pass
+from litefupzl.actions.mutual_like import (
+    MutualLikePreparation,
+    MutualLikeResult,
+    execute_prepared_mutual_likes,
+    prepare_mutual_like_candidates,
+    run_mutual_like_pass,
+)
 from litefupzl.actions.read import human_like_scroll
 from litefupzl.browser.fingerprint import build_context_options
 from litefupzl.browser.navigation import (
@@ -68,6 +74,9 @@ _ONESHOT_TIMINGS_SETTLE_TIMEOUT_SECONDS = 5.0
 _ONESHOT_TIMINGS_STOP_TIMEOUT_SECONDS = 1.0
 _ONESHOT_TIMINGS_SHUTDOWN_TIMEOUT_SECONDS = 40.0
 _ONESHOT_COOKIE_FINALIZE_TIMEOUT_SECONDS = 90.0
+_ONESHOT_MUTUAL_LIKE_PREFETCH_RESERVE_SECONDS = 10.0
+_ONESHOT_MUTUAL_LIKE_REQUEST_INTERVAL_SECONDS = 1.0
+_ONESHOT_MUTUAL_LIKE_STOP_TIMEOUT_SECONDS = 20.0
 _ONESHOT_VOLATILE_COOKIE_NAMES = {"_forum_session", "cf_clearance"}
 _LOGIN_PROBE_PHASES = {
     "bootstrap", "bootstrap-cf-retry", "bootstrap-rate-limit", "rate-limit-cf-retry",
@@ -453,12 +462,19 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
     temp_profile = Path(tempfile.mkdtemp(prefix=f"litefupzl-{slot.slot_alias}-"))
     pw = context = main_page = json_page = None
     http_session = None
+    http_lock = asyncio.Lock()
     timings_tracker = None
     drain_timings_observations = None
     slot_start = time.monotonic()
     duration_seconds = slot.duration_minutes * 60
     deadline = slot_start + duration_seconds
-    mutual_like_done = False
+    mutual_like_prefetch_task: asyncio.Task | None = None
+    mutual_like_prefetch_stop = Event()
+    mutual_like_prefetch_result: MutualLikePreparation | None = None
+    mutual_like_task: asyncio.Task | None = None
+    mutual_like_stop = Event()
+    mutual_like_result_recorded = False
+    mutual_like_users: list[str] = []
 
     try:
         pw, context, main_page, json_page = await asyncio.wait_for(
@@ -698,6 +714,7 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
                 user_agent=browser_user_agent,
                 browser_context=context,
                 http_session=http_session,
+                http_lock=http_lock,
                 json_page=json_page,
             )
         except Exception:
@@ -730,6 +747,33 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
                 code=WarningCode.NEW_TOPIC_POOL_EXHAUSTED.value,
             )
 
+        mutual_like_users = list(getattr(config, "mutual_like_users", []) or [])
+        if mutual_like_users:
+            prefetch_deadline = min(
+                deadline,
+                slot_start + (duration_seconds / 2) - _ONESHOT_MUTUAL_LIKE_PREFETCH_RESERVE_SECONDS,
+            )
+            recorder.emit(
+                slot.slot_alias,
+                "mutual-like-prefetch",
+                "started",
+                code=f"target_count={len(mutual_like_users)}",
+            )
+            mutual_like_prefetch_task = asyncio.create_task(
+                _prefetch_mutual_like_candidates(
+                    slot_cookies=slot_cookies,
+                    config=config,
+                    actor_username=username,
+                    user_agent=browser_user_agent,
+                    browser_context=context,
+                    http_session=http_session,
+                    http_lock=http_lock,
+                    stop_event=mutual_like_prefetch_stop,
+                    deadline=prefetch_deadline,
+                    slot_alias=slot.slot_alias,
+                )
+            )
+
         visited: set[int] = set()
         countable_new_topic_ids: set[int] = set()
         counted_new_topic_ids: set[int] = set()
@@ -739,7 +783,74 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
         topic_urls = {topic.id: topic.url for topic in topic_list}
 
         while time.monotonic() < deadline:
+            if mutual_like_prefetch_task is not None and mutual_like_prefetch_task.done():
+                try:
+                    mutual_like_prefetch_result = mutual_like_prefetch_task.result()
+                except BaseException:
+                    mutual_like_prefetch_result = MutualLikePreparation(
+                        enabled=True,
+                        target_count=len(mutual_like_users),
+                        stopped=True,
+                        warning_code="MUTUAL_LIKE_WARNING",
+                    )
+                recorder.emit(
+                    slot.slot_alias,
+                    "mutual-like-prefetch",
+                    "finished",
+                    code=f"candidates={len(mutual_like_prefetch_result.prepared_candidates)}",
+                )
+                mutual_like_prefetch_task = None
+
+            if mutual_like_task is not None and mutual_like_task.done() and not mutual_like_result_recorded:
+                try:
+                    completed_like_result = mutual_like_task.result()
+                except BaseException:
+                    completed_like_result = MutualLikeResult(
+                        enabled=True,
+                        target_count=len(mutual_like_users),
+                        stopped=True,
+                        warning_code="MUTUAL_LIKE_WARNING",
+                    )
+                _record_mutual_like_result(result, completed_like_result, recorder, slot.slot_alias)
+                mutual_like_result_recorded = True
+                mutual_like_task = None
+
             if timings_tracker.has_pending_rate_limit:
+                if mutual_like_task is not None:
+                    await _finish_mutual_like_task(
+                        mutual_like_task,
+                        mutual_like_stop,
+                        timeout_seconds=_ONESHOT_MUTUAL_LIKE_STOP_TIMEOUT_SECONDS,
+                    )
+                    try:
+                        completed_like_result = mutual_like_task.result()
+                    except BaseException:
+                        completed_like_result = MutualLikeResult(
+                            enabled=True,
+                            target_count=len(mutual_like_users),
+                            stopped=True,
+                            warning_code="MUTUAL_LIKE_WARNING",
+                        )
+                    _record_mutual_like_result(result, completed_like_result, recorder, slot.slot_alias)
+                    mutual_like_result_recorded = True
+                    mutual_like_task = None
+                if mutual_like_prefetch_task is not None:
+                    await _finish_mutual_like_task(
+                        mutual_like_prefetch_task,
+                        mutual_like_prefetch_stop,
+                        timeout_seconds=_ONESHOT_MUTUAL_LIKE_STOP_TIMEOUT_SECONDS,
+                    )
+                    if mutual_like_prefetch_task.done():
+                        try:
+                            mutual_like_prefetch_result = mutual_like_prefetch_task.result()
+                        except BaseException:
+                            mutual_like_prefetch_result = MutualLikePreparation(
+                                enabled=True,
+                                target_count=len(mutual_like_users),
+                                stopped=True,
+                                warning_code="MUTUAL_LIKE_WARNING",
+                            )
+                        mutual_like_prefetch_task = None
                 recovered = await _recover_timings_rate_limits(
                     main_page, timings_tracker, topic_urls=topic_urls, deadline=deadline,
                     recorder=recorder, slot_alias=slot.slot_alias,
@@ -754,6 +865,41 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
                 recorder=recorder,
             )
             if topic_index >= len(topic_list):
+                if mutual_like_prefetch_task is not None:
+                    await _finish_mutual_like_task(
+                        mutual_like_prefetch_task,
+                        mutual_like_prefetch_stop,
+                        timeout_seconds=_ONESHOT_MUTUAL_LIKE_STOP_TIMEOUT_SECONDS,
+                    )
+                    if mutual_like_prefetch_task.done():
+                        try:
+                            mutual_like_prefetch_result = mutual_like_prefetch_task.result()
+                        except BaseException:
+                            mutual_like_prefetch_result = MutualLikePreparation(
+                                enabled=True,
+                                target_count=len(mutual_like_users),
+                                stopped=True,
+                                warning_code="MUTUAL_LIKE_WARNING",
+                            )
+                        mutual_like_prefetch_task = None
+                if mutual_like_task is not None:
+                    await _finish_mutual_like_task(
+                        mutual_like_task,
+                        mutual_like_stop,
+                        timeout_seconds=_ONESHOT_MUTUAL_LIKE_STOP_TIMEOUT_SECONDS,
+                    )
+                    try:
+                        completed_like_result = mutual_like_task.result()
+                    except BaseException:
+                        completed_like_result = MutualLikeResult(
+                            enabled=True,
+                            target_count=len(mutual_like_users),
+                            stopped=True,
+                            warning_code="MUTUAL_LIKE_WARNING",
+                        )
+                    _record_mutual_like_result(result, completed_like_result, recorder, slot.slot_alias)
+                    mutual_like_result_recorded = True
+                    mutual_like_task = None
                 try:
                     remaining_target = max(
                         0,
@@ -770,6 +916,7 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
                             user_agent=browser_user_agent,
                             browser_context=context,
                             http_session=http_session,
+                            http_lock=http_lock,
                             json_page=json_page,
                         ),
                         timings_tracker,
@@ -881,32 +1028,113 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
 
             if timings_tracker.has_pending_rate_limit:
                 continue
-            if _should_run_mutual_like_pass(
-                mutual_like_done=mutual_like_done,
-                mutual_like_enabled=bool(getattr(config, "mutual_like_users", [])),
-                slot_start=slot_start,
-                duration_seconds=duration_seconds,
-                now=time.monotonic(),
+            if (
+                not mutual_like_result_recorded
+                and mutual_like_task is None
+                and bool(mutual_like_users)
+                and time.monotonic() >= slot_start + (duration_seconds / 2)
             ):
-                mutual_like_done = True
-                try:
-                    await _run_until_timings_rate_limit(
-                        _run_midpoint_mutual_like_pass(
+                if mutual_like_prefetch_task is not None:
+                    await _finish_mutual_like_task(
+                        mutual_like_prefetch_task,
+                        mutual_like_prefetch_stop,
+                        timeout_seconds=_ONESHOT_MUTUAL_LIKE_STOP_TIMEOUT_SECONDS,
+                    )
+                    try:
+                        mutual_like_prefetch_result = mutual_like_prefetch_task.result()
+                    except BaseException:
+                        mutual_like_prefetch_result = MutualLikePreparation(
+                            enabled=True,
+                            target_count=len(mutual_like_users),
+                            stopped=True,
+                            warning_code="MUTUAL_LIKE_WARNING",
+                        )
+                    mutual_like_prefetch_task = None
+                if mutual_like_prefetch_result is None:
+                    mutual_like_prefetch_result = MutualLikePreparation(
+                        enabled=True,
+                        target_count=len(mutual_like_users),
+                        stopped=True,
+                        warning_code="MUTUAL_LIKE_WARNING",
+                    )
+                if mutual_like_prefetch_result.stopped:
+                    completed_like_result = MutualLikeResult(
+                        enabled=mutual_like_prefetch_result.enabled,
+                        target_count=mutual_like_prefetch_result.target_count,
+                        quota_per_target=mutual_like_prefetch_result.quota_per_target,
+                        stopped=True,
+                        warning_code=mutual_like_prefetch_result.warning_code,
+                        artifacts=list(mutual_like_prefetch_result.artifacts),
+                    )
+                    _record_mutual_like_result(result, completed_like_result, recorder, slot.slot_alias)
+                    mutual_like_result_recorded = True
+                else:
+                    mutual_like_stop = Event()
+                    mutual_like_task = asyncio.create_task(
+                        _execute_prefetched_mutual_likes(
                             slot_cookies=slot_cookies,
-                            config=config,
-                            result=result,
-                            recorder=recorder,
-                            slot_alias=slot.slot_alias,
+                            preparation=mutual_like_prefetch_result,
                             actor_username=username,
                             user_agent=browser_user_agent,
                             browser_context=context,
                             http_session=http_session,
-                        ),
-                        timings_tracker,
-                        page=main_page,
+                            http_lock=http_lock,
+                            stop_event=mutual_like_stop,
+                            slot_alias=slot.slot_alias,
+                        )
                     )
-                except _TimingsRateLimitPause:
-                    continue
+                    recorder.emit(slot.slot_alias, "mutual-like", "started", code="PREFETCHED_QUEUE")
+
+        if mutual_like_prefetch_task is not None:
+            await _finish_mutual_like_task(
+                mutual_like_prefetch_task,
+                mutual_like_prefetch_stop,
+                timeout_seconds=_ONESHOT_MUTUAL_LIKE_STOP_TIMEOUT_SECONDS,
+            )
+            if mutual_like_prefetch_task.done():
+                try:
+                    mutual_like_prefetch_result = mutual_like_prefetch_task.result()
+                except BaseException:
+                    mutual_like_prefetch_result = MutualLikePreparation(
+                        enabled=True,
+                        target_count=len(mutual_like_users),
+                        stopped=True,
+                        warning_code="MUTUAL_LIKE_WARNING",
+                    )
+                mutual_like_prefetch_task = None
+        if mutual_like_task is not None:
+            await _finish_mutual_like_task(
+                mutual_like_task,
+                mutual_like_stop,
+                timeout_seconds=_ONESHOT_MUTUAL_LIKE_STOP_TIMEOUT_SECONDS,
+            )
+            try:
+                completed_like_result = mutual_like_task.result()
+            except BaseException:
+                completed_like_result = MutualLikeResult(
+                    enabled=True,
+                    target_count=len(mutual_like_users),
+                    stopped=True,
+                    warning_code="MUTUAL_LIKE_WARNING",
+                )
+            _record_mutual_like_result(result, completed_like_result, recorder, slot.slot_alias)
+            mutual_like_result_recorded = True
+            mutual_like_task = None
+        if mutual_like_prefetch_result is not None and not mutual_like_result_recorded:
+            _record_mutual_like_result(
+                result,
+                MutualLikeResult(
+                    enabled=mutual_like_prefetch_result.enabled,
+                    target_count=mutual_like_prefetch_result.target_count,
+                    quota_per_target=mutual_like_prefetch_result.quota_per_target,
+                    stopped=mutual_like_prefetch_result.stopped,
+                    warning_code=mutual_like_prefetch_result.warning_code,
+                    artifacts=list(mutual_like_prefetch_result.artifacts),
+                ),
+                recorder,
+                slot.slot_alias,
+            )
+            mutual_like_result_recorded = True
 
         _reconcile_confirmed_new_topics(
             eligible_topic_ids=countable_new_topic_ids,
@@ -953,6 +1181,57 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
         return _finish_result(result)
     finally:
         async def finalize_slot() -> None:
+            nonlocal mutual_like_prefetch_task, mutual_like_task, mutual_like_result_recorded, mutual_like_prefetch_result
+            if mutual_like_prefetch_task is not None:
+                await _finish_mutual_like_task(
+                    mutual_like_prefetch_task,
+                    mutual_like_prefetch_stop,
+                    timeout_seconds=_ONESHOT_MUTUAL_LIKE_STOP_TIMEOUT_SECONDS,
+                )
+                if mutual_like_prefetch_task.done():
+                    try:
+                        mutual_like_prefetch_result = mutual_like_prefetch_task.result()
+                    except BaseException:
+                        mutual_like_prefetch_result = MutualLikePreparation(
+                            enabled=True,
+                            target_count=len(mutual_like_users),
+                            stopped=True,
+                            warning_code="MUTUAL_LIKE_WARNING",
+                        )
+                    mutual_like_prefetch_task = None
+            if mutual_like_task is not None:
+                await _finish_mutual_like_task(
+                    mutual_like_task,
+                    mutual_like_stop,
+                    timeout_seconds=_ONESHOT_MUTUAL_LIKE_STOP_TIMEOUT_SECONDS,
+                )
+                try:
+                    completed_like_result = mutual_like_task.result()
+                except BaseException:
+                    completed_like_result = MutualLikeResult(
+                        enabled=True,
+                        target_count=len(mutual_like_users),
+                        stopped=True,
+                        warning_code="MUTUAL_LIKE_WARNING",
+                    )
+                _record_mutual_like_result(result, completed_like_result, recorder, slot.slot_alias)
+                mutual_like_result_recorded = True
+                mutual_like_task = None
+            if mutual_like_prefetch_result is not None and not mutual_like_result_recorded:
+                _record_mutual_like_result(
+                    result,
+                    MutualLikeResult(
+                        enabled=mutual_like_prefetch_result.enabled,
+                        target_count=mutual_like_prefetch_result.target_count,
+                        quota_per_target=mutual_like_prefetch_result.quota_per_target,
+                        stopped=mutual_like_prefetch_result.stopped,
+                        warning_code=mutual_like_prefetch_result.warning_code,
+                        artifacts=list(mutual_like_prefetch_result.artifacts),
+                    ),
+                    recorder,
+                    slot.slot_alias,
+                )
+                mutual_like_result_recorded = True
             timings_stopped = True
             if timings_tracker is not None and main_page is not None:
                 try:
@@ -2598,22 +2877,37 @@ async def _run_http_with_cookie_sync(
     function,
     *args,
     cooperative_cancel: bool = False,
+    lock: asyncio.Lock | None = None,
+    stop_event: Event | None = None,
     **kwargs,
 ):
     """Run an HTTP helper with live browser cookies and propagate rotations back."""
+    if lock is not None:
+        async with lock:
+            return await _run_http_with_cookie_sync(
+                context,
+                http_session,
+                function,
+                *args,
+                cooperative_cancel=cooperative_cancel,
+                stop_event=stop_event,
+                **kwargs,
+            )
     browser_baseline = await context.cookies()
     sync_cookies_from_browser(http_session, browser_baseline)
-    stop_event = Event() if cooperative_cancel else None
-    if stop_event is not None:
-        kwargs["stop_event"] = stop_event
+    worker_stop_event = stop_event
+    if cooperative_cancel and worker_stop_event is None:
+        worker_stop_event = Event()
+    if worker_stop_event is not None:
+        kwargs["stop_event"] = worker_stop_event
     worker = asyncio.create_task(
         asyncio.to_thread(function, *args, http_session=http_session, **kwargs)
     )
     try:
         return await asyncio.shield(worker)
     except asyncio.CancelledError as cancelled_error:
-        if stop_event is not None:
-            stop_event.set()
+        if worker_stop_event is not None:
+            worker_stop_event.set()
         while not worker.done():
             try:
                 await asyncio.shield(worker)
@@ -2634,6 +2928,7 @@ async def _build_topic_queue(
     user_agent: str | None = None,
     browser_context=None,
     http_session=None,
+    http_lock: asyncio.Lock | None = None,
     json_page=None,
     pages: int | None = None,
     max_pages: int | None = None,
@@ -2661,6 +2956,7 @@ async def _build_topic_queue(
                 get_latest_topics_pages_via_http,
                 *args,
                 cooperative_cancel=True,
+                lock=http_lock,
                 **kwargs,
             )
         else:
@@ -2751,6 +3047,16 @@ async def _run_midpoint_mutual_like_pass(
     else:
         like_result = await asyncio.to_thread(run_mutual_like_pass, *args, **kwargs)
 
+    _record_mutual_like_result(result, like_result, recorder, slot_alias)
+    return like_result
+
+
+def _record_mutual_like_result(
+    result: SlotResult,
+    like_result: MutualLikeResult,
+    recorder: PublicRecorder,
+    slot_alias: str,
+) -> None:
     result.mutual_like_enabled = like_result.enabled
     result.mutual_like_target_count = like_result.target_count
     result.mutual_like_liked_count = like_result.liked_count
@@ -2770,12 +3076,23 @@ async def _run_midpoint_mutual_like_pass(
     if like_result.warning_code:
         if like_result.warning_code not in result.warning_codes:
             result.warning_codes.append(like_result.warning_code)
+        if result.status == SlotStatus.SUCCESS:
+            result.status = SlotStatus.WARNING
+        stopped_artifact = next(
+            (item for item in reversed(like_result.artifacts) if item.get("stopped")),
+            None,
+        )
+        phase_code = (
+            f" phase={stopped_artifact.get('phase')} status_code={stopped_artifact.get('status_code')}"
+            if stopped_artifact is not None
+            else ""
+        )
         recorder.emit(
             slot_alias,
             "mutual-like",
             "warning",
             level="warning",
-            code=f"enabled={str(like_result.enabled).lower()} target_count={like_result.target_count} liked={like_result.liked_count}",
+            code=f"enabled={str(like_result.enabled).lower()} target_count={like_result.target_count} liked={like_result.liked_count}{phase_code}",
         )
     elif not like_result.enabled or like_result.quota_per_target <= 0:
         recorder.emit(
@@ -2791,7 +3108,93 @@ async def _run_midpoint_mutual_like_pass(
             "ok",
             code=f"enabled=true target_count={like_result.target_count} liked={like_result.liked_count}",
         )
-    return like_result
+
+
+async def _prefetch_mutual_like_candidates(
+    *,
+    slot_cookies: list[dict],
+    config,
+    actor_username: str,
+    user_agent: str,
+    browser_context,
+    http_session,
+    http_lock: asyncio.Lock,
+    stop_event: Event,
+    deadline: float,
+    slot_alias: str,
+) -> MutualLikePreparation:
+    """Prefetch bounded mutual-like candidates in one throttled HTTP worker."""
+    return await _run_http_with_cookie_sync(
+        browser_context,
+        http_session,
+        prepare_mutual_like_candidates,
+        slot_cookies,
+        _BASE_URL,
+        list(getattr(config, "mutual_like_users", []) or []),
+        actor_username=actor_username,
+        slot_alias=slot_alias,
+        user_agent=user_agent,
+        deadline=deadline,
+        request_interval_seconds=_ONESHOT_MUTUAL_LIKE_REQUEST_INTERVAL_SECONDS,
+        cooperative_cancel=True,
+        lock=http_lock,
+        stop_event=stop_event,
+    )
+
+
+async def _execute_prefetched_mutual_likes(
+    *,
+    slot_cookies: list[dict],
+    preparation: MutualLikePreparation,
+    actor_username: str,
+    user_agent: str,
+    browser_context,
+    http_session,
+    http_lock: asyncio.Lock,
+    stop_event: Event,
+    slot_alias: str,
+) -> MutualLikeResult:
+    """Execute the prepared like queue through the serialized HTTP worker."""
+    return await _run_http_with_cookie_sync(
+        browser_context,
+        http_session,
+        execute_prepared_mutual_likes,
+        slot_cookies,
+        _BASE_URL,
+        preparation,
+        actor_username=actor_username,
+        slot_alias=slot_alias,
+        user_agent=user_agent,
+        request_interval_seconds=_ONESHOT_MUTUAL_LIKE_REQUEST_INTERVAL_SECONDS,
+        cooperative_cancel=True,
+        lock=http_lock,
+        stop_event=stop_event,
+    )
+
+
+async def _finish_mutual_like_task(
+    task: asyncio.Task | None,
+    stop_event: Event | None,
+    *,
+    timeout_seconds: float,
+) -> object | None:
+    """Stop and drain a background mutual-like task without leaking its worker."""
+    if task is None:
+        return None
+    if not task.done() and stop_event is not None:
+        stop_event.set()
+    try:
+        return await asyncio.wait_for(asyncio.shield(task), timeout=timeout_seconds)
+    except asyncio.TimeoutError:
+        if not task.done():
+            task.cancel()
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=timeout_seconds)
+        except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
+            return None
+    except (asyncio.CancelledError, Exception):
+        return None
+    return None
 
 
 def _finish_result(result: SlotResult) -> SlotResult:
