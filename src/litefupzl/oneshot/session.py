@@ -71,7 +71,7 @@ _ONESHOT_LOGIN_TIMEOUT_SECONDS = 420
 _ONESHOT_BROWSER_SESSION_PROBE_TIMEOUT_SECONDS = 12
 _ONESHOT_TOPIC_TIMINGS_CONFIRM_TIMEOUT_SECONDS = 5
 _ONESHOT_TIMINGS_SETTLE_TIMEOUT_SECONDS = 5.0
-_ONESHOT_TIMINGS_STOP_TIMEOUT_SECONDS = 1.0
+_ONESHOT_TIMINGS_STOP_TIMEOUT_SECONDS = 3.0
 _ONESHOT_TIMINGS_SHUTDOWN_TIMEOUT_SECONDS = 40.0
 _ONESHOT_COOKIE_FINALIZE_TIMEOUT_SECONDS = 90.0
 _ONESHOT_MUTUAL_LIKE_PREFETCH_RESERVE_SECONDS = 10.0
@@ -427,23 +427,37 @@ async def _read_topic_with_rate_limit_recovery(
 
 async def _stop_timings_before_cookie_refresh(page, tracker: TopicTimingsTracker) -> bool:
     """Let the final POST finish, then stop the document before reading cookies."""
-    await tracker.wait_for_settlement(timeout_seconds=_ONESHOT_TIMINGS_SETTLE_TIMEOUT_SECONDS)
+    shutdown_deadline = time.monotonic() + _ONESHOT_TIMINGS_SHUTDOWN_TIMEOUT_SECONDS
+
+    def remaining_seconds() -> float:
+        return max(0.0, shutdown_deadline - time.monotonic())
+
+    await tracker.wait_for_settlement(
+        timeout_seconds=min(_ONESHOT_TIMINGS_SETTLE_TIMEOUT_SECONDS, remaining_seconds()),
+    )
     try:
-        await asyncio.wait_for(safe_goto(page, "about:blank"), timeout=10)
+        await asyncio.wait_for(
+            safe_goto(page, "about:blank"),
+            timeout=min(10.0, remaining_seconds()),
+        )
     except Exception:
         try:
-            await asyncio.wait_for(page.close(), timeout=10)
+            await asyncio.wait_for(page.close(), timeout=min(10.0, remaining_seconds()))
         except Exception:
             return False
-    if await tracker.wait_for_settlement(timeout_seconds=_ONESHOT_TIMINGS_STOP_TIMEOUT_SECONDS):
+        return await tracker.wait_for_settlement(timeout_seconds=remaining_seconds())
+    if await tracker.wait_for_settlement(
+        timeout_seconds=min(_ONESHOT_TIMINGS_STOP_TIMEOUT_SECONDS, remaining_seconds()),
+    ):
         return True
-    # Navigation can leave a keepalive request outstanding. Close the source
-    # page before persisting its final cookie, keeping the context available.
+    # Navigation can leave a keepalive request outstanding. Close its source
+    # page, then use the remaining shutdown budget for the final response and
+    # requestfinished events before taking the Cookie snapshot.
     try:
-        await asyncio.wait_for(page.close(), timeout=10)
+        await asyncio.wait_for(page.close(), timeout=min(10.0, remaining_seconds()))
     except Exception:
         return False
-    return await tracker.wait_for_settlement(timeout_seconds=_ONESHOT_TIMINGS_STOP_TIMEOUT_SECONDS)
+    return await tracker.wait_for_settlement(timeout_seconds=remaining_seconds())
 
 
 async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -> SlotResult:
@@ -1237,7 +1251,7 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
                 try:
                     timings_stopped = await asyncio.wait_for(
                         _stop_timings_before_cookie_refresh(main_page, timings_tracker),
-                        timeout=_ONESHOT_TIMINGS_SHUTDOWN_TIMEOUT_SECONDS,
+                        timeout=_ONESHOT_TIMINGS_SHUTDOWN_TIMEOUT_SECONDS + 1.0,
                     )
                 except Exception:
                     timings_stopped = False

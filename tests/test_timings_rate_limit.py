@@ -692,6 +692,54 @@ async def test_slot_settles_final_request_before_cookie_snapshot(slot_runtime, m
 
 
 @pytest.mark.asyncio
+async def test_slot_waits_for_delayed_keepalive_after_page_close_before_cookie_snapshot(slot_runtime, monkeypatch):
+    from litefupzl.oneshot import session
+    from litefupzl.oneshot.logging import tally_run_result
+    from litefupzl.oneshot.models import RunResult
+
+    state = slot_runtime
+    state.response_batches = [(200,)]
+    response = _Response(42)
+    cookie_state = {"live": "initial", "persisted": None}
+
+    async def read(_page, **kwargs):
+        state.callbacks["request"](response.request)
+        return True, None
+
+    def finish_keepalive():
+        cookie_state["live"] = "rotated-after-page-close"
+        state.callbacks["response"](response)
+        state.callbacks["requestfinished"](response.request)
+
+    async def close_page():
+        asyncio.get_running_loop().call_later(0.05, finish_keepalive)
+
+    async def finalize(_context, _slot, _config, result, _recorder):
+        cookie_state["persisted"] = cookie_state["live"]
+        result.cookie_refresh_ok = True
+        return True
+
+    monkeypatch.setattr(session, "_read_topic_to_bottom", read)
+    monkeypatch.setattr(session, "_finalize_cookie_refresh", finalize)
+    monkeypatch.setattr(session, "_ONESHOT_TIMINGS_SETTLE_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(session, "_ONESHOT_TIMINGS_STOP_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(session, "_ONESHOT_TIMINGS_SHUTDOWN_TIMEOUT_SECONDS", 0.2)
+    state.page.close.side_effect = close_page
+
+    result = await asyncio.wait_for(
+        session.run_slot_session(state.slot, state.config, _Recorder()), timeout=1,
+    )
+    aggregate = RunResult(started_at="synthetic", slot_results=[result])
+    tally_run_result(aggregate)
+
+    assert result.cookie_refresh_ok is True
+    assert result.timings_unconfirmed_count == 0
+    assert cookie_state["persisted"] == "rotated-after-page-close"
+    assert aggregate.final_status == "success"
+    state.page.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("cancel_phase", ["settle", "blank", "page-close", "cookie-finalize"])
 @pytest.mark.parametrize("cancel_twice", [False, True])
 async def test_external_cancellation_waits_for_cookie_checkpoint_and_resource_shutdown(
@@ -871,6 +919,7 @@ async def test_unsettled_keepalive_never_writes_early_cookie_snapshot(slot_runti
 
     state = slot_runtime
     state.response_batches = [(200,)]
+    monkeypatch.setattr(session, "_ONESHOT_TIMINGS_SHUTDOWN_TIMEOUT_SECONDS", 0.05)
     response = _Response(42)
     live_cookie = {"value": "initial"}
     writer = AsyncMock()
@@ -887,7 +936,7 @@ async def test_unsettled_keepalive_never_writes_early_cookie_snapshot(slot_runti
     monkeypatch.setattr(session, "_read_topic_to_bottom", read)
     monkeypatch.setattr(session, "_finalize_cookie_refresh", writer)
     state.context.close.side_effect = close
-    result = await asyncio.wait_for(session.run_slot_session(state.slot, state.config, _Recorder()), timeout=1)
+    result = await asyncio.wait_for(session.run_slot_session(state.slot, state.config, _Recorder()), timeout=2)
     aggregate = RunResult(started_at="synthetic", slot_results=[result])
     tally_run_result(aggregate)
 
@@ -922,7 +971,7 @@ async def test_cleanup_step_timeout_still_closes_resources_and_updates_counts(sl
         monkeypatch.setattr(session, "_finalize_cookie_refresh", never_finishes)
         monkeypatch.setattr(session, "_ONESHOT_COOKIE_FINALIZE_TIMEOUT_SECONDS", 0.01)
 
-    result = await asyncio.wait_for(session.run_slot_session(state.slot, state.config, _Recorder()), timeout=1)
+    result = await asyncio.wait_for(session.run_slot_session(state.slot, state.config, _Recorder()), timeout=2)
     aggregate = RunResult(started_at="synthetic", slot_results=[result])
     tally_run_result(aggregate)
 
