@@ -55,6 +55,7 @@ class PostLikeState:
     resolved_post_id: int | None = None
     rate_limited: bool = False
     challenge_blocked: bool = False
+    retryable_rate_limit: bool = False
 
 
 @dataclass(frozen=True)
@@ -424,9 +425,21 @@ def prepare_mutual_like_candidates(
             }
             preparation.artifacts.append(artifact)
             if status in _BLOCKING_STATUS_CODES or is_challenge:
-                preparation.stopped = True
                 preparation.warning_code = "MUTUAL_LIKE_RATE_LIMITED" if status == 429 else "MUTUAL_LIKE_WARNING"
-                artifact["stopped"] = True
+                # A typed read-only 429 has already exhausted its bounded
+                # same-request retries. Preserve candidates prepared before
+                # the limit so the like phase can execute them, while ending
+                # discovery at the exact blocked offset. Forbidden responses,
+                # challenges, and untyped failures remain terminal.
+                resumable_read_limit = (
+                    status == 429
+                    and isinstance(exc, HttpStatusError)
+                    and not is_challenge
+                    and on_rate_limit is not None
+                )
+                if not resumable_read_limit:
+                    preparation.stopped = True
+                artifact["stopped"] = not resumable_read_limit
                 return preparation
             preparation.warning_code = preparation.warning_code or "MUTUAL_LIKE_WARNING"
             continue
@@ -453,6 +466,7 @@ def prepare_mutual_like_candidates(
             user_agent=user_agent,
             request_gate=request_gate,
             on_rate_limit=retry_read_after_rate_limit,
+            resume_on_rate_limit=on_rate_limit is not None,
             **({"http_session": http_session} if http_session is not None else {}),
         )
         if scan_stop_reason is not None:
@@ -471,9 +485,12 @@ def prepare_mutual_like_candidates(
         preparation.artifacts.append(artifact)
         if state.status_code in _BLOCKING_STATUS_CODES or state.rate_limited or state.challenge_blocked:
             artifact["skip_reason"] = "challenge" if state.challenge_blocked else "rate_limited" if state.status_code == 429 or state.rate_limited else "blocked"
-            artifact["stopped"] = True
-            preparation.stopped = True
             preparation.warning_code = "MUTUAL_LIKE_RATE_LIMITED" if artifact["skip_reason"] == "rate_limited" else "MUTUAL_LIKE_WARNING"
+            if not state.retryable_rate_limit:
+                artifact["stopped"] = True
+                preparation.stopped = True
+            else:
+                artifact["stopped"] = False
             return preparation
         if state.already_liked:
             artifact["skip_reason"] = "already_liked"
@@ -598,6 +615,7 @@ def get_post_like_state_via_http(
     http_session=None,
     request_gate=None,
     on_rate_limit: Callable[[HttpStatusError], bool] | None = None,
+    resume_on_rate_limit: bool = False,
 ) -> PostLikeState:
     """Inspect the exact candidate and verify its identity before liking."""
     unavailable = PostLikeState(already_liked=False, likeable=False, status_code=200)
@@ -649,6 +667,12 @@ def get_post_like_state_via_http(
             resolved_post_id=post_id,
             rate_limited=status == 429,
             challenge_blocked=is_challenge,
+            retryable_rate_limit=(
+                isinstance(exc, HttpStatusError)
+                and status == 429
+                and not is_challenge
+                and resume_on_rate_limit
+            ),
         )
 
     if not isinstance(target_post, dict):

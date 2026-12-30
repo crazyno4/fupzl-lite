@@ -923,6 +923,52 @@ def test_preparation_stops_immediately_when_exact_post_is_rate_limited(monkeypat
     like.assert_not_called()
 
 
+def test_exhausted_typed_feed_rate_limit_preserves_prepared_queue(monkeypatch):
+    from types import SimpleNamespace
+
+    from litefupzl.actions import mutual_like
+    from litefupzl.discourse import http_bypass
+
+    now = datetime(2026, 5, 28, tzinfo=timezone.utc)
+    clock = [100.0]
+    requests = []
+
+    def request(_session, _method, url, **_kwargs):
+        requests.append(url)
+        if "/posts/101.json" in url:
+            return SimpleNamespace(
+                status_code=200, headers={}, text="", json=lambda: {
+                    "id": 101, "topic_id": 111, "post_number": 45,
+                    "username": "alice", "actions_summary": [{"id": 2, "can_act": True}],
+                },
+            )
+        return SimpleNamespace(
+            status_code=429,
+            headers={"Retry-After": "0", "Content-Type": "application/json"},
+            text="{}", json=lambda: {"error_type": "rate_limit"},
+        )
+
+    monkeypatch.setattr(mutual_like.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(mutual_like.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    monkeypatch.setattr(http_bypass, "_request_preserving_login_cookie", request)
+    monkeypatch.setattr(http_bypass, "_normalize_login_cookie_after_response", lambda *_args: None)
+    monkeypatch.setattr(mutual_like, "fetch_user_actions_via_http", lambda *args, **kwargs: [
+        {"post_id": 101, "topic_id": 111, "created_at": now.isoformat()},
+        {"post_id": 102, "topic_id": 111, "created_at": now.isoformat()},
+    ] if kwargs["action_filter"] == "5" else [])
+
+    preparation = mutual_like.prepare_mutual_like_candidates(
+        [], "https://forum.example", ["alice"], actor_username="reader",
+        slot_alias="slot-001", now=now, deadline=200,
+        http_session=SimpleNamespace(headers={}), on_rate_limit=lambda _delay: True,
+    )
+
+    assert [item.candidate.post_id for item in preparation.prepared_candidates] == [101]
+    assert preparation.stopped is False
+    assert preparation.warning_code == "MUTUAL_LIKE_RATE_LIMITED"
+    assert preparation.artifacts[-1]["stopped"] is False
+
+
 def test_preparation_paces_feed_and_exact_post_requests(monkeypatch):
     from litefupzl.actions import mutual_like
 
