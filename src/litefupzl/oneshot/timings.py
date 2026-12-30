@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import time
 from collections.abc import Awaitable, Callable
@@ -40,6 +41,7 @@ def _retry_after_seconds(value: str | None, *, now: float | None = None) -> floa
 class _RateLimitState:
     count: int
     not_before: float
+    post_number: int | None = None
     attempts: int = 0
     first_retry_request: int | None = None
 
@@ -106,6 +108,10 @@ class TopicTimingsTracker:
         return max((state.not_before for state in self._rate_limits.values()), default=0.0)
 
     @property
+    def has_pending_requests(self) -> bool:
+        return bool(self._pending_requests)
+
+    @property
     def unresolved_rejection_count(self) -> int:
         return self.rejection_count - self.recovered_rate_limit_count
 
@@ -163,6 +169,10 @@ class TopicTimingsTracker:
         self._rate_limit_event.clear()
         return True
 
+    def rate_limit_post_number(self, topic_id: int) -> int:
+        state = self._rate_limits.get(topic_id)
+        return state.post_number if state is not None and state.post_number is not None else 1
+
     async def wait_for_rate_limit(self) -> None:
         await self._rate_limit_event.wait()
 
@@ -178,21 +188,28 @@ class TopicTimingsTracker:
                 return
             status = int(response.status)
             sequence = self._requests.pop(response.request, None)
-            topic_id = _topic_id_from_response(response)
+            topic_id, post_numbers = _timings_topic_and_posts(response)
             self.response_count += 1
             if status >= 400:
                 self.rejection_count += 1
             if status == 429:
                 self.rate_limited_count += 1
                 headers = getattr(response, "headers", {})
-                retry_after = headers.get("retry-after") if isinstance(headers, dict) else None
+                retry_after = next(
+                    (value for name, value in headers.items() if name.lower() == "retry-after"), None,
+                ) if isinstance(headers, dict) else None
                 not_before = time.monotonic() + _retry_after_seconds(retry_after)
+                post_number = min(post_numbers, default=None)
                 state = self._rate_limits.get(topic_id)
                 if state is None:
-                    self._rate_limits[topic_id] = _RateLimitState(count=1, not_before=not_before)
+                    self._rate_limits[topic_id] = _RateLimitState(
+                        count=1, not_before=not_before, post_number=post_number,
+                    )
                 else:
                     state.count += 1
                     state.not_before = max(state.not_before, not_before)
+                    if post_number is not None:
+                        state.post_number = min(state.post_number or post_number, post_number)
                     state.first_retry_request = None
                 if topic_id in self._events:
                     self._events[topic_id].clear()
@@ -233,20 +250,47 @@ class TopicTimingsTracker:
         return self.is_confirmed(topic_id)
 
 
-def _topic_id_from_response(response) -> int | None:
-    request = getattr(response, "request", None)
-    post_data = getattr(request, "post_data", None)
-    if callable(post_data):
-        post_data = post_data()
-    if not isinstance(post_data, str) or not post_data:
+def _positive_integer(value) -> int | None:
+    text = str(value)
+    if not text.isascii() or not text.isdigit() or len(text) > 19:
         return None
-    values = parse_qs(post_data).get("topic_id")
-    if not values:
-        return None
+    number = int(text)
+    return number if 0 < number < 2**63 else None
+
+
+def _timings_topic_and_posts(response) -> tuple[int | None, tuple[int, ...]]:
+    """Retain only identifiers from an observed frontend timing submission."""
     try:
-        return int(values[0])
-    except (TypeError, ValueError):
-        return None
+        request = getattr(response, "request", None)
+        post_data = getattr(request, "post_data", None)
+        if callable(post_data):
+            post_data = post_data()
+        if isinstance(post_data, bytes):
+            post_data = post_data.decode("utf-8")
+        if not isinstance(post_data, str) or not post_data:
+            return None, ()
+        if post_data.lstrip().startswith("{"):
+            data = json.loads(post_data)
+            topic_id = _positive_integer(data.get("topic_id"))
+            timings = data.get("timings", {})
+            if not isinstance(timings, dict):
+                timings = {}
+        else:
+            data = parse_qs(post_data, keep_blank_values=True, max_num_fields=4096)
+            topic_values = data.get("topic_id", [])
+            topic_id = _positive_integer(topic_values[0]) if len(topic_values) == 1 else None
+            timings = {
+                name[8:-1]: values[0]
+                for name, values in data.items()
+                if name.startswith("timings[") and name.endswith("]") and len(values) == 1
+            }
+        posts = {
+            number for post, duration in timings.items()
+            if (number := _positive_integer(post)) is not None and _positive_integer(duration) is not None
+        }
+        return topic_id, tuple(sorted(posts))
+    except Exception:
+        return None, ()
 
 
 def record_topics_timing_status(
@@ -275,6 +319,7 @@ def attach_topics_timing_observer(
     browser_name: str,
     *,
     tracker: TopicTimingsTracker | None = None,
+    on_rate_limit: Callable[[], None] | None = None,
 ) -> Callable[[], Awaitable[None]] | None:
     """Attach a Playwright response listener for public-safe /topics/timings statuses."""
     if getattr(page, "_litefupzl_topic_timings_observer_attached", False):
@@ -312,6 +357,8 @@ def attach_topics_timing_observer(
             return
         if tracker is not None:
             tracker.observe_response(response)
+        if response.status == 429 and on_rate_limit is not None:
+            on_rate_limit()
         record_topics_timing_status(
             recorder,
             slot_alias=slot_alias,

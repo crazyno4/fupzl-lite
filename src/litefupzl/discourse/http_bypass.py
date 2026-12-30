@@ -37,6 +37,7 @@ class PostActionResult:
     already_acted: bool
     status_code: int
     detail: str = ""
+    cancelled: bool = False
 
 
 def _clean_user_agent(user_agent: str | None) -> str | None:
@@ -456,6 +457,7 @@ def like_post_via_post_actions(
     topic_url: str,
     user_agent: str | None = None,
     http_session: requests.Session | None = None,
+    stop_event: Event | None = None,
 ) -> PostActionResult:
     """Submit a standard Discourse like request via /post_actions."""
     session = _session_for_request(
@@ -465,7 +467,14 @@ def like_post_via_post_actions(
         user_agent=user_agent,
         http_session=http_session,
     )
+    cancelled_result = PostActionResult(
+        ok=False, already_acted=False, status_code=0, detail="cancelled", cancelled=True,
+    )
+    if stop_event is not None and stop_event.is_set():
+        return cancelled_result
     csrf_token = _get_csrf_token(session)
+    if stop_event is not None and stop_event.is_set():
+        return cancelled_result
     if not csrf_token:
         return PostActionResult(ok=False, already_acted=False, status_code=403, detail="csrf unavailable")
 
@@ -916,6 +925,24 @@ def fetch_user_actions_via_http(
     )
     actions = data.get("user_actions", [])
     return actions if isinstance(actions, list) else []
+
+
+def get_post_detail_via_http(
+    cookies: list[dict],
+    base_url: str,
+    post_id: int,
+    *,
+    user_agent: str | None = None,
+    http_session: requests.Session | None = None,
+) -> dict:
+    """Fetch one exact post using the authenticated HTTP session."""
+    return fetch_json(
+        cookies,
+        f"{base_url}/posts/{post_id}.json",
+        referer=base_url,
+        user_agent=user_agent,
+        **_http_session_kwargs(http_session),
+    )
 
 
 def get_topic_detail_via_http(

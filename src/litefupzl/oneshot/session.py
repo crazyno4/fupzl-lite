@@ -73,6 +73,7 @@ _ONESHOT_TOPIC_TIMINGS_CONFIRM_TIMEOUT_SECONDS = 5
 _ONESHOT_TIMINGS_SETTLE_TIMEOUT_SECONDS = 5.0
 _ONESHOT_TIMINGS_STOP_TIMEOUT_SECONDS = 3.0
 _ONESHOT_TIMINGS_SHUTDOWN_TIMEOUT_SECONDS = 40.0
+_ONESHOT_TIMINGS_RECOVERY_ATTEMPT_SECONDS = 100.0
 _ONESHOT_COOKIE_FINALIZE_TIMEOUT_SECONDS = 90.0
 _ONESHOT_MUTUAL_LIKE_PREFETCH_RESERVE_SECONDS = 10.0
 _ONESHOT_MUTUAL_LIKE_REQUEST_INTERVAL_SECONDS = 1.0
@@ -317,6 +318,9 @@ async def _read_topic_before_deadline(page, url: str, deadline: float) -> tuple[
         if remaining <= 0:
             raise TimeoutError
         await asyncio.wait_for(safe_goto(page, url), timeout=remaining)
+        bring_to_front = getattr(page, "bring_to_front", None)
+        if callable(bring_to_front):
+            await asyncio.wait_for(bring_to_front(), timeout=max(0.0, deadline - time.monotonic()))
         stage = "dwell"
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -373,19 +377,26 @@ async def _recover_timings_rate_limits(
             return False
         recorder.emit(slot_alias, "timings-rate-limit", "resumed", code="NATURAL_POST_REQUIRED")
         recovered_before = tracker.recovered_rate_limit_count
+        # An explicit post URL avoids reopening a previously accepted topic at
+        # its remembered end. The number comes from the rejected frontend POST.
+        retry_url = _timings_recovery_url(
+            topic_urls[topic_id], topic_id=topic_id, post_number=tracker.rate_limit_post_number(topic_id),
+        )
+        if retry_url is None:
+            recorder.emit(slot_alias, "timings-rate-limit", "failed", code="TOPIC_PROOF_MISSING")
+            return False
+        retry_deadline = min(deadline, time.monotonic() + _ONESHOT_TIMINGS_RECOVERY_ATTEMPT_SECONDS)
         try:
             await _run_until_timings_rate_limit(
-                _read_topic_before_deadline(page, topic_urls[topic_id], min(deadline, time.monotonic() + 30)),
+                _read_topic_before_deadline(page, retry_url, min(retry_deadline, time.monotonic() + 20)),
                 tracker,
                 page=page,
             )
-            await _run_until_timings_rate_limit(
-                tracker.wait_for_confirmation(
-                    topic_id, timeout_seconds=min(10.0, max(0.0, deadline - time.monotonic())),
-                ),
-                tracker,
-                page=page,
-            )
+            if not tracker.is_confirmed(topic_id):
+                await _run_until_timings_rate_limit(
+                    _wait_for_recovery_timing(page, tracker, topic_id, retry_deadline),
+                    tracker, page=page,
+                )
         except _TimingsRateLimitPause:
             continue
         if tracker.recovered_rate_limit_count > recovered_before:
@@ -396,33 +407,73 @@ async def _recover_timings_rate_limits(
     return True
 
 
-async def _read_topic_with_rate_limit_recovery(
-    page,
-    topic: Topic,
-    tracker: TopicTimingsTracker,
-    *,
-    topic_urls: dict[int, str],
-    topic_deadline: float,
-    deadline: float,
-    recorder: PublicRecorder,
-    slot_alias: str,
-) -> tuple[bool, str | None]:
-    while True:
-        if tracker.has_pending_rate_limit:
-            recovered = await _recover_timings_rate_limits(
-                page, tracker, topic_urls=topic_urls, deadline=deadline,
-                recorder=recorder, slot_alias=slot_alias,
+def _timings_recovery_url(topic_url: str, *, topic_id: int, post_number: int) -> str | None:
+    try:
+        if type(post_number) is not int or not 0 < post_number < 2**63:
+            return None
+        parsed = urlsplit(topic_url)
+        parts = parsed.path.rstrip("/").split("/")
+        if (
+            parsed.scheme != "https" or parsed.hostname != "linux.do"
+            or parsed.username is not None or parsed.password is not None or parsed.port not in {None, 443}
+            or len(parts) not in {4, 5} or parts[1] != "t" or parts[3] != str(topic_id)
+            or not parts[2]
+        ):
+            return None
+        return f"{_BASE_URL}{'/'.join(parts[:4])}/{post_number}"
+    except ValueError:
+        return None
+
+
+async def _wait_for_recovery_timing(page, tracker: TopicTimingsTracker, topic_id: int, deadline: float) -> None:
+    """Use the frontend's topic-exit flush or its regular minute-long flush."""
+    reading_url = page.url
+    home_clicked = False
+    try:
+        remaining = max(0.0, deadline - time.monotonic())
+        if remaining <= 0:
+            return
+        home = await asyncio.wait_for(page.query_selector(".d-header .title a[href]"), timeout=min(3.0, remaining))
+        if home is not None:
+            href = await asyncio.wait_for(
+                home.get_attribute("href"), timeout=min(3.0, max(0.0, deadline - time.monotonic())),
             )
-            if not recovered:
-                return False, "READ_FAILED_TIMINGS_RATE_LIMIT"
-            topic_deadline = deadline
-        try:
-            return await _run_until_timings_rate_limit(
-                _read_topic_before_deadline(page, topic.url, topic_deadline), tracker,
-                page=page,
+            # Only click the site's existing home link. Discourse handles this
+            # as a route transition, whose deactivate hook flushes measured
+            # onscreen time even when the posts were already marked read.
+            target = await asyncio.wait_for(
+                home.get_attribute("target"), timeout=min(3.0, max(0.0, deadline - time.monotonic())),
             )
-        except _TimingsRateLimitPause:
-            continue
+            if href in {"/", _BASE_URL, f"{_BASE_URL}/"} and target in {None, "", "_self"}:
+                home_clicked = True
+                await asyncio.wait_for(
+                    home.click(timeout=5_000), timeout=min(5.0, max(0.0, deadline - time.monotonic())),
+                )
+    except Exception:
+        # Themes can replace the header. Stay on the actual reading page and
+        # allow the regular >60 second flush to submit its own measured data.
+        pass
+    if home_clicked and not tracker.is_confirmed(topic_id):
+        if await tracker.wait_for_confirmation(
+            topic_id, timeout_seconds=min(5.0, max(0.0, deadline - time.monotonic())),
+        ):
+            return
+        # A themed home link may navigate the whole document. Return to actual
+        # reading if it produced no usable timing. Preserve in-flight requests
+        # so a slow response can settle and rotate cookies before navigation.
+        if tracker.has_pending_requests:
+            await tracker.wait_for_settlement(timeout_seconds=max(0.0, deadline - time.monotonic()))
+        if tracker.is_confirmed(topic_id):
+            return
+        if not tracker.has_pending_requests and not tracker.rate_limit_pause_requested:
+            fallback_url = _timings_recovery_url(
+                reading_url, topic_id=topic_id, post_number=tracker.rate_limit_post_number(topic_id),
+            )
+            if fallback_url is not None:
+                await _read_topic_before_deadline(page, fallback_url, min(deadline, time.monotonic() + 5))
+    await tracker.wait_for_confirmation(
+        topic_id, timeout_seconds=max(0.0, deadline - time.monotonic()),
+    )
 
 
 async def _stop_timings_before_cookie_refresh(page, tracker: TopicTimingsTracker) -> bool:
@@ -489,6 +540,29 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
     mutual_like_stop = Event()
     mutual_like_result_recorded = False
     mutual_like_users: list[str] = []
+    mutual_like_prefetch_interrupted = False
+    prefetch_deadline = slot_start + (duration_seconds / 2) - _ONESHOT_MUTUAL_LIKE_PREFETCH_RESERVE_SECONDS
+
+    def stop_background_requests() -> None:
+        nonlocal mutual_like_prefetch_interrupted
+        if mutual_like_prefetch_task is not None and not mutual_like_prefetch_task.done():
+            mutual_like_prefetch_interrupted = True
+        mutual_like_prefetch_stop.set()
+        mutual_like_stop.set()
+
+    def start_mutual_like_prefetch() -> asyncio.Task:
+        recorder.emit(
+            slot.slot_alias, "mutual-like-prefetch", "started",
+            code=f"target_count={len(mutual_like_users)}",
+        )
+        return asyncio.create_task(
+            _prefetch_mutual_like_candidates(
+                slot_cookies=slot_cookies, config=config, actor_username=username,
+                user_agent=browser_user_agent, browser_context=context,
+                http_session=http_session, http_lock=http_lock, stop_event=mutual_like_prefetch_stop,
+                deadline=prefetch_deadline, slot_alias=slot.slot_alias,
+            )
+        )
 
     try:
         pw, context, main_page, json_page = await asyncio.wait_for(
@@ -513,6 +587,7 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
             slot.slot_alias,
             config.browser_name,
             tracker=timings_tracker,
+            on_rate_limit=stop_background_requests,
         )
         browser_user_agent = await _get_browser_user_agent(main_page)
         http_session = create_authenticated_session(
@@ -763,30 +838,8 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
 
         mutual_like_users = list(getattr(config, "mutual_like_users", []) or [])
         if mutual_like_users:
-            prefetch_deadline = min(
-                deadline,
-                slot_start + (duration_seconds / 2) - _ONESHOT_MUTUAL_LIKE_PREFETCH_RESERVE_SECONDS,
-            )
-            recorder.emit(
-                slot.slot_alias,
-                "mutual-like-prefetch",
-                "started",
-                code=f"target_count={len(mutual_like_users)}",
-            )
-            mutual_like_prefetch_task = asyncio.create_task(
-                _prefetch_mutual_like_candidates(
-                    slot_cookies=slot_cookies,
-                    config=config,
-                    actor_username=username,
-                    user_agent=browser_user_agent,
-                    browser_context=context,
-                    http_session=http_session,
-                    http_lock=http_lock,
-                    stop_event=mutual_like_prefetch_stop,
-                    deadline=prefetch_deadline,
-                    slot_alias=slot.slot_alias,
-                )
-            )
+            prefetch_deadline = min(deadline, prefetch_deadline)
+            mutual_like_prefetch_task = start_mutual_like_prefetch()
 
         visited: set[int] = set()
         countable_new_topic_ids: set[int] = set()
@@ -830,12 +883,25 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
                 mutual_like_task = None
 
             if timings_tracker.has_pending_rate_limit:
+                # The response listener stops the cooperative workers at once.
+                # Park the document before awaiting their cookie-sync cleanup.
+                stop_background_requests()
+                await asyncio.wait_for(safe_goto(main_page, "about:blank"), timeout=10)
+                restart_prefetch = (
+                    mutual_like_prefetch_interrupted
+                    and bool(mutual_like_users)
+                    and not mutual_like_result_recorded
+                    and mutual_like_task is None
+                )
                 if mutual_like_task is not None:
                     await _finish_mutual_like_task(
                         mutual_like_task,
                         mutual_like_stop,
                         timeout_seconds=_ONESHOT_MUTUAL_LIKE_STOP_TIMEOUT_SECONDS,
                     )
+                    if not mutual_like_task.done():
+                        recorder.emit(slot.slot_alias, "timings-rate-limit", "failed", code="BACKGROUND_STOP_TIMEOUT")
+                        break
                     try:
                         completed_like_result = mutual_like_task.result()
                     except BaseException:
@@ -854,23 +920,40 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
                         mutual_like_prefetch_stop,
                         timeout_seconds=_ONESHOT_MUTUAL_LIKE_STOP_TIMEOUT_SECONDS,
                     )
-                    if mutual_like_prefetch_task.done():
-                        try:
-                            mutual_like_prefetch_result = mutual_like_prefetch_task.result()
-                        except BaseException:
-                            mutual_like_prefetch_result = MutualLikePreparation(
-                                enabled=True,
-                                target_count=len(mutual_like_users),
-                                stopped=True,
-                                warning_code="MUTUAL_LIKE_WARNING",
-                            )
-                        mutual_like_prefetch_task = None
+                    if not mutual_like_prefetch_task.done():
+                        recorder.emit(slot.slot_alias, "timings-rate-limit", "failed", code="BACKGROUND_STOP_TIMEOUT")
+                        break
+                    try:
+                        mutual_like_prefetch_result = mutual_like_prefetch_task.result()
+                    except BaseException:
+                        mutual_like_prefetch_result = MutualLikePreparation(
+                            enabled=True,
+                            target_count=len(mutual_like_users),
+                            stopped=True,
+                            warning_code="MUTUAL_LIKE_WARNING",
+                        )
+                    mutual_like_prefetch_task = None
+                if mutual_like_prefetch_result is not None and any(
+                    artifact.get("status_code") in {403, 429} or artifact.get("skip_reason") == "challenge"
+                    for artifact in mutual_like_prefetch_result.artifacts
+                ):
+                    restart_prefetch = False
                 recovered = await _recover_timings_rate_limits(
                     main_page, timings_tracker, topic_urls=topic_urls, deadline=deadline,
                     recorder=recorder, slot_alias=slot.slot_alias,
                 )
                 if not recovered:
                     break
+                mutual_like_prefetch_interrupted = False
+                if restart_prefetch:
+                    now = time.monotonic()
+                    if now >= prefetch_deadline:
+                        remaining = deadline - now - _ONESHOT_MUTUAL_LIKE_PREFETCH_RESERVE_SECONDS
+                        prefetch_deadline = now + max(0.0, remaining / 2)
+                    if now < prefetch_deadline:
+                        mutual_like_prefetch_stop = Event()
+                        mutual_like_prefetch_result = None
+                        mutual_like_prefetch_task = start_mutual_like_prefetch()
             _reconcile_confirmed_new_topics(
                 eligible_topic_ids=countable_new_topic_ids,
                 counted_topic_ids=counted_new_topic_ids,
@@ -976,10 +1059,9 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
 
             timings_tracker.prepare(topic.id)
             try:
-                read_completed, read_failure_code = await _read_topic_with_rate_limit_recovery(
-                    main_page, topic, timings_tracker, topic_urls=topic_urls,
-                    topic_deadline=topic_deadline, deadline=deadline,
-                    recorder=recorder, slot_alias=slot.slot_alias,
+                read_completed, read_failure_code = await _run_until_timings_rate_limit(
+                    _read_topic_before_deadline(main_page, topic.url, topic_deadline),
+                    timings_tracker, page=main_page,
                 )
                 if read_completed:
                     result.read_ok = True
@@ -988,6 +1070,12 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
                 else:
                     read_warning_seen = True
                     last_read_failure_code = read_failure_code or WarningCode.READ_FAILED.value
+            except _TimingsRateLimitPause:
+                # Re-enter through the slot-level recovery path so prefetch and
+                # execution are drained before any retry or cooldown sleep.
+                visited.discard(topic.id)
+                topic_index -= 1
+                continue
             except SessionFatalError:
                 result.cf_seen = True
                 result.warning_codes.append(WarningCode.CF_BLOCKED.value)
@@ -1047,6 +1135,7 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
                 and mutual_like_task is None
                 and bool(mutual_like_users)
                 and time.monotonic() >= slot_start + (duration_seconds / 2)
+                and (mutual_like_prefetch_task is None or time.monotonic() >= prefetch_deadline)
             ):
                 if mutual_like_prefetch_task is not None:
                     await _finish_mutual_like_task(

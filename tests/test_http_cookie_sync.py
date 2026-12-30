@@ -580,7 +580,7 @@ async def test_cancelled_mutual_like_finishes_active_post_but_stops_next_post():
     ]
 
     def fake_collect(*_args, **_kwargs):
-        return candidates
+        yield candidates
 
     def fake_state(*_args, **_kwargs):
         return mutual_like.PostLikeState(already_liked=False, likeable=True, status_code=200)
@@ -591,10 +591,10 @@ async def test_cancelled_mutual_like_finishes_active_post_but_stops_next_post():
         liked_posts.append(post_id)
         return PostActionResult(ok=True, already_acted=False, status_code=200)
 
-    previous_collect = mutual_like.collect_candidates_for_target
+    previous_collect = mutual_like._iter_candidate_pages_for_target
     previous_state = mutual_like.get_post_like_state_via_http
     previous_like = mutual_like.like_post_via_post_actions
-    mutual_like.collect_candidates_for_target = fake_collect
+    mutual_like._iter_candidate_pages_for_target = fake_collect
     mutual_like.get_post_like_state_via_http = fake_state
     mutual_like.like_post_via_post_actions = fake_like
 
@@ -623,7 +623,7 @@ async def test_cancelled_mutual_like_finishes_active_post_but_stops_next_post():
             await task
     finally:
         release.set()
-        mutual_like.collect_candidates_for_target = previous_collect
+        mutual_like._iter_candidate_pages_for_target = previous_collect
         mutual_like.get_post_like_state_via_http = previous_state
         mutual_like.like_post_via_post_actions = previous_like
         session.close()

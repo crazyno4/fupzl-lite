@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import re
 import time
-from dataclasses import dataclass, field
+from collections import deque
+from collections.abc import Generator
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from threading import Event
 
 from litefupzl.discourse.http_bypass import (
     fetch_user_actions_via_http,
+    get_post_detail_via_http,
     get_topic_detail_via_http,
     like_post_via_post_actions,
 )
@@ -27,7 +30,7 @@ LOOKBACK_DAYS = 30
 _PAGE_SIZE = 30
 _MAX_USER_ACTION_PAGES = 20
 _BLOCKING_STATUS_CODES = {403, 429}
-_MAX_CANDIDATES_INSPECTED_PER_TARGET = 30
+_MAX_CANDIDATES_INSPECTED_PER_TARGET = 2 * _PAGE_SIZE * _MAX_USER_ACTION_PAGES
 
 
 @dataclass(frozen=True)
@@ -102,68 +105,109 @@ def collect_candidates_for_target(
     max_candidates: int | None = None,
 ) -> list[MutualLikeCandidate]:
     """Fetch recent replies and topic first-post candidates for one target."""
+    if max_candidates is not None and max_candidates <= 0:
+        return []
+
+    candidates: list[MutualLikeCandidate] = []
+    for page in _iter_candidate_pages_for_target(
+        cookies,
+        base_url,
+        username,
+        target_alias=target_alias,
+        now=now,
+        user_agent=user_agent,
+        http_session=http_session,
+        stop_event=stop_event,
+        request_gate=request_gate,
+    ):
+        candidates.extend(page)
+        if max_candidates is not None and len(candidates) >= max_candidates:
+            candidates = candidates[:max_candidates]
+            break
+
+    candidates.sort(key=lambda item: item.created_at)
+    return [
+        replace(candidate, candidate_alias=f"candidate-{index:04d}")
+        for index, candidate in enumerate(candidates, start=1)
+    ]
+
+
+def _iter_candidate_pages_for_target(
+    cookies: list[dict],
+    base_url: str,
+    username: str,
+    *,
+    target_alias: str,
+    now: datetime | None = None,
+    user_agent: str | None = None,
+    http_session=None,
+    stop_event: Event | None = None,
+    request_gate=None,
+) -> Generator[list[MutualLikeCandidate], None, str | None]:
+    """Yield bounded pages with replies and topic first-posts interleaved."""
     reference_now = _as_utc(now or datetime.now(timezone.utc))
     cutoff = reference_now - timedelta(days=LOOKBACK_DAYS)
-    candidates: list[MutualLikeCandidate] = []
     seen_posts: set[int] = set()
     seen_topic_first_posts: set[int] = set()
-
-    for action_filter, kind in (
+    candidate_index = 0
+    active_feeds = [
         (USER_ACTION_FILTER_REPLIES, "reply"),
         (USER_ACTION_FILTER_TOPICS, "topic"),
-    ):
-        offset = 0
-        for _page in range(_MAX_USER_ACTION_PAGES):
+    ]
+
+    for page_index in range(_MAX_USER_ACTION_PAGES):
+        pages: list[list[MutualLikeCandidate]] = []
+        for action_filter, kind in list(active_feeds):
             if stop_event is not None and stop_event.is_set():
-                break
+                return
             if request_gate is not None and not request_gate():
-                break
+                return
             actions = fetch_user_actions_via_http(
                 cookies,
                 base_url,
                 username,
                 action_filter=action_filter,
-                offset=offset,
+                offset=page_index * _PAGE_SIZE,
                 user_agent=user_agent,
                 **({"http_session": http_session} if http_session is not None else {}),
             )
             if not actions:
-                break
+                active_feeds.remove((action_filter, kind))
+                continue
 
+            page_candidates: list[MutualLikeCandidate] = []
             oldest_seen: datetime | None = None
-            reached_candidate_limit = False
             for action in actions:
+                if not isinstance(action, dict):
+                    continue
                 created_at = _parse_action_datetime(action.get("created_at"))
                 if created_at is None:
                     continue
                 oldest_seen = created_at if oldest_seen is None else min(oldest_seen, created_at)
-                if created_at < cutoff:
+                if created_at < cutoff or created_at > reference_now:
                     continue
 
                 topic_id = _safe_int(action.get("topic_id"))
                 if topic_id is None:
                     continue
                 post_id = _safe_int(action.get("post_id"))
-                if kind == "reply" and post_id is not None:
-                    if post_id in seen_posts:
-                        continue
-                    seen_posts.add(post_id)
+                if post_id is None and (kind == "reply" or action.get("post_id") is not None):
+                    continue
+                if post_id is not None and post_id in seen_posts:
+                    continue
                 if kind == "topic":
                     # Some Discourse payloads omit post_id for topic actions.
-                    # Deduplicate topic first-posts by topic id in that case.
-                    dedupe_key = post_id if post_id is not None else topic_id
-                    if dedupe_key in seen_topic_first_posts:
+                    if topic_id in seen_topic_first_posts:
                         continue
-                    seen_topic_first_posts.add(dedupe_key)
-                    if post_id is not None and post_id in seen_posts:
-                        continue
-                    if post_id is not None:
-                        seen_posts.add(post_id)
+                    seen_topic_first_posts.add(topic_id)
+                if post_id is not None:
+                    seen_posts.add(post_id)
 
-                candidates.append(
+                candidate_index += 1
+                page_candidates.append(
                     MutualLikeCandidate(
                         target_alias=target_alias,
-                        candidate_alias="",
+                        candidate_alias=f"candidate-{candidate_index:04d}",
                         kind=kind,
                         created_at=created_at,
                         post_id=post_id,
@@ -171,27 +215,20 @@ def collect_candidates_for_target(
                         topic_slug=str(action.get("slug") or "topic"),
                     )
                 )
-                if max_candidates is not None and len(candidates) >= max_candidates:
-                    reached_candidate_limit = True
-                    break
+            page_candidates.sort(key=lambda item: item.created_at)
+            pages.append(page_candidates)
+            if len(actions) < _PAGE_SIZE or (oldest_seen is not None and oldest_seen < cutoff):
+                active_feeds.remove((action_filter, kind))
 
-            if reached_candidate_limit or len(actions) < _PAGE_SIZE or (oldest_seen is not None and oldest_seen < cutoff):
-                break
-            offset += _PAGE_SIZE
-
-    candidates.sort(key=lambda item: item.created_at)
-    return [
-        MutualLikeCandidate(
-            target_alias=candidate.target_alias,
-            candidate_alias=f"candidate-{index:04d}",
-            kind=candidate.kind,
-            created_at=candidate.created_at,
-            post_id=candidate.post_id,
-            topic_id=candidate.topic_id,
-            topic_slug=candidate.topic_slug,
-        )
-        for index, candidate in enumerate(candidates, start=1)
-    ]
+        candidates: list[MutualLikeCandidate] = []
+        for index in range(max((len(page) for page in pages), default=0)):
+            for page in pages:
+                if index < len(page):
+                    candidates.append(page[index])
+        yield candidates
+        if not active_feeds:
+            return
+    return "page_limit"
 
 
 def prepare_mutual_like_candidates(
@@ -227,47 +264,105 @@ def prepare_mutual_like_candidates(
 
     reference_now = _as_utc(now or datetime.now(timezone.utc))
     last_request_at: float | None = None
+    scan_stop_reason: str | None = None
+
+    def record_incomplete_scan(target_alias: str | None, reason: str) -> None:
+        preparation.warning_code = preparation.warning_code or "MUTUAL_LIKE_WARNING"
+        if reason == "cancelled":
+            preparation.stopped = True
+        preparation.artifacts.append({
+            "ts": utc_now_iso(),
+            "slot": slot_alias,
+            "target_alias": target_alias,
+            "candidate_alias": None,
+            "kind": None,
+            "phase": "candidate_scan",
+            "status_code": None,
+            "skip_reason": reason,
+            "already_liked": False,
+            "rate_limited": False,
+            "stopped": reason == "cancelled",
+        })
 
     def request_gate() -> bool:
-        nonlocal last_request_at
+        nonlocal last_request_at, scan_stop_reason
         if stop_event is not None and stop_event.is_set():
+            scan_stop_reason = "cancelled"
             return False
         if deadline is not None and time.monotonic() >= deadline:
+            scan_stop_reason = "deadline"
             return False
         if last_request_at is not None and request_interval_seconds > 0:
             wait_seconds = request_interval_seconds - (time.monotonic() - last_request_at)
             if wait_seconds > 0:
+                if deadline is not None:
+                    wait_seconds = min(wait_seconds, max(0.0, deadline - time.monotonic()))
                 if stop_event is None:
                     time.sleep(wait_seconds)
                 elif stop_event.wait(wait_seconds):
+                    scan_stop_reason = "cancelled"
                     return False
                 if deadline is not None and time.monotonic() >= deadline:
+                    scan_stop_reason = "deadline"
                     return False
         last_request_at = time.monotonic()
         return True
 
+    targets = deque()
+    candidate_queues: dict[str, deque[MutualLikeCandidate]] = {}
+    prepared_counts: dict[str, int] = {}
+    inspected_counts: dict[str, int] = {}
     for target_index, username in enumerate(usernames, start=1):
-        if stop_event is not None and stop_event.is_set():
-            break
-        if deadline is not None and time.monotonic() >= deadline:
-            break
         if actor_username and username.casefold() == actor_username.casefold():
             continue
-
         target_alias = f"target-{target_index:03d}"
+        pages = _iter_candidate_pages_for_target(
+            cookies,
+            base_url,
+            username,
+            target_alias=target_alias,
+            now=reference_now,
+            user_agent=user_agent,
+            http_session=http_session,
+            stop_event=stop_event,
+            request_gate=request_gate,
+        )
+        targets.append((username, target_alias, iter(pages)))
+        candidate_queues[target_alias] = deque()
+        prepared_counts[target_alias] = 0
+        inspected_counts[target_alias] = 0
+
+    while targets:
+        if stop_event is not None and stop_event.is_set():
+            record_incomplete_scan(None, "cancelled")
+            break
+        if deadline is not None and time.monotonic() >= deadline:
+            record_incomplete_scan(None, "deadline")
+            break
+        username, target_alias, pages = targets.popleft()
+        if prepared_counts[target_alias] >= quota:
+            continue
+        if inspected_counts[target_alias] >= max_candidates_per_target:
+            record_incomplete_scan(target_alias, "candidate_limit")
+            continue
+
         try:
-            candidates = collect_candidates_for_target(
-                cookies,
-                base_url,
-                username,
-                target_alias=target_alias,
-                now=reference_now,
-                user_agent=user_agent,
-                **({"http_session": http_session} if http_session is not None else {}),
-                **({"stop_event": stop_event} if stop_event is not None else {}),
-                request_gate=request_gate,
-                max_candidates=max_candidates_per_target,
-            )
+            pending = candidate_queues[target_alias]
+            if not pending:
+                pending.extend(next(pages))
+        except StopIteration as exc:
+            if stop_event is not None and stop_event.is_set():
+                record_incomplete_scan(target_alias, "cancelled")
+                return preparation
+            if deadline is not None and time.monotonic() >= deadline:
+                record_incomplete_scan(target_alias, "deadline")
+                return preparation
+            if scan_stop_reason is not None:
+                record_incomplete_scan(target_alias, scan_stop_reason)
+                return preparation
+            if exc.value == "page_limit":
+                record_incomplete_scan(target_alias, "page_limit")
+            continue
         except Exception as exc:
             status = _status_from_exception(exc)
             is_challenge = _is_challenge_exception(exc)
@@ -292,57 +387,63 @@ def prepare_mutual_like_candidates(
             preparation.warning_code = preparation.warning_code or "MUTUAL_LIKE_WARNING"
             continue
 
-        prepared_for_target = 0
-        for candidate in candidates:
-            if prepared_for_target >= quota:
-                break
-            if stop_event is not None and stop_event.is_set():
-                return preparation
-            if deadline is not None and time.monotonic() >= deadline:
-                return preparation
-            if not request_gate():
-                return preparation
-            state = get_post_like_state_via_http(
-                cookies,
-                base_url,
-                topic_id=candidate.topic_id,
-                topic_slug=candidate.topic_slug,
-                post_id=candidate.post_id,
-                kind=candidate.kind,
-                actor_username=actor_username,
-                user_agent=user_agent,
-                **({"http_session": http_session} if http_session is not None else {}),
+        targets.append((username, target_alias, pages))
+        if not pending:
+            continue
+        if stop_event is not None and stop_event.is_set():
+            record_incomplete_scan(target_alias, "cancelled")
+            return preparation
+        if deadline is not None and time.monotonic() >= deadline:
+            record_incomplete_scan(target_alias, "deadline")
+            return preparation
+        candidate = pending.popleft()
+        state = get_post_like_state_via_http(
+            cookies,
+            base_url,
+            topic_id=candidate.topic_id,
+            topic_slug=candidate.topic_slug,
+            post_id=candidate.post_id,
+            kind=candidate.kind,
+            actor_username=actor_username,
+            expected_username=username,
+            user_agent=user_agent,
+            request_gate=request_gate,
+            **({"http_session": http_session} if http_session is not None else {}),
+        )
+        if scan_stop_reason is not None:
+            record_incomplete_scan(target_alias, scan_stop_reason)
+            return preparation
+        inspected_counts[target_alias] += 1
+        artifact = _base_artifact(slot_alias, candidate)
+        artifact.update(
+            {
+                "phase": "topic_detail",
+                "status_code": state.status_code,
+                "already_liked": state.already_liked,
+                "rate_limited": state.rate_limited,
+            }
+        )
+        preparation.artifacts.append(artifact)
+        if state.status_code in _BLOCKING_STATUS_CODES or state.rate_limited or state.challenge_blocked:
+            artifact["skip_reason"] = "challenge" if state.challenge_blocked else "rate_limited" if state.status_code == 429 or state.rate_limited else "blocked"
+            artifact["stopped"] = True
+            preparation.stopped = True
+            preparation.warning_code = "MUTUAL_LIKE_RATE_LIMITED" if artifact["skip_reason"] == "rate_limited" else "MUTUAL_LIKE_WARNING"
+            return preparation
+        if state.already_liked:
+            artifact["skip_reason"] = "already_liked"
+            continue
+        if not state.likeable or (state.resolved_post_id or candidate.post_id) is None:
+            artifact["skip_reason"] = "not_likeable"
+            continue
+        preparation.prepared_candidates.append(
+            PreparedMutualLikeCandidate(
+                candidate,
+                state,
+                len(preparation.artifacts) - 1,
             )
-            artifact = _base_artifact(slot_alias, candidate)
-            artifact.update(
-                {
-                    "phase": "topic_detail",
-                    "status_code": state.status_code,
-                    "already_liked": state.already_liked,
-                    "rate_limited": state.rate_limited,
-                }
-            )
-            preparation.artifacts.append(artifact)
-            if state.status_code in _BLOCKING_STATUS_CODES or state.rate_limited or state.challenge_blocked:
-                artifact["skip_reason"] = "challenge" if state.challenge_blocked else "rate_limited" if state.status_code == 429 or state.rate_limited else "blocked"
-                artifact["stopped"] = True
-                preparation.stopped = True
-                preparation.warning_code = "MUTUAL_LIKE_RATE_LIMITED" if artifact["skip_reason"] == "rate_limited" else "MUTUAL_LIKE_WARNING"
-                return preparation
-            if state.already_liked:
-                artifact["skip_reason"] = "already_liked"
-                continue
-            if not state.likeable or (state.resolved_post_id or candidate.post_id) is None:
-                artifact["skip_reason"] = "not_likeable"
-                continue
-            preparation.prepared_candidates.append(
-                PreparedMutualLikeCandidate(
-                    candidate,
-                    state,
-                    len(preparation.artifacts) - 1,
-                )
-            )
-            prepared_for_target += 1
+        )
+        prepared_counts[target_alias] += 1
 
     return preparation
 
@@ -405,6 +506,7 @@ def execute_prepared_mutual_likes(
             topic_url=topic_url,
             user_agent=user_agent,
             **({"http_session": http_session} if http_session is not None else {}),
+            **({"stop_event": stop_event} if stop_event is not None else {}),
         )
         artifact = preparation.artifacts[prepared.artifact_index]
         artifact.update(
@@ -415,6 +517,12 @@ def execute_prepared_mutual_likes(
                 "rate_limited": action_result.status_code == 429,
             }
         )
+        if action_result.cancelled:
+            artifact["skip_reason"] = "cancelled"
+            artifact["stopped"] = True
+            result.stopped = True
+            del result.artifacts[prepared.artifact_index + 1 :]
+            return result
         if action_result.ok:
             artifact["skip_reason"] = "already_liked" if action_result.already_acted else None
             if not action_result.already_acted:
@@ -440,19 +548,49 @@ def get_post_like_state_via_http(
     post_id: int | None,
     kind: str,
     actor_username: str | None = None,
+    expected_username: str | None = None,
     user_agent: str | None = None,
     http_session=None,
+    request_gate=None,
 ) -> PostLikeState:
-    """Inspect topic detail and return whether a candidate post is likeable."""
+    """Inspect the exact candidate and verify its identity before liking."""
+    unavailable = PostLikeState(already_liked=False, likeable=False, status_code=200)
+    if kind not in {"topic", "reply"} or _safe_int(topic_id) is None:
+        return unavailable
+    if post_id is not None and _safe_int(post_id) is None:
+        return unavailable
+    if post_id is None and kind != "topic":
+        return unavailable
+    if request_gate is not None and not request_gate():
+        return replace(unavailable, status_code=0)
+
     try:
-        data = get_topic_detail_via_http(
-            cookies,
-            base_url,
-            topic_id,
-            slug=topic_slug,
-            user_agent=user_agent,
-            **({"http_session": http_session} if http_session is not None else {}),
-        )
+        if post_id is not None:
+            target_post = get_post_detail_via_http(
+                cookies,
+                base_url,
+                post_id,
+                user_agent=user_agent,
+                **({"http_session": http_session} if http_session is not None else {}),
+            )
+        else:
+            data = get_topic_detail_via_http(
+                cookies,
+                base_url,
+                topic_id,
+                slug=topic_slug,
+                user_agent=user_agent,
+                **({"http_session": http_session} if http_session is not None else {}),
+            )
+            if not isinstance(data, dict) or _safe_int(data.get("id")) != topic_id:
+                return unavailable
+            post_stream = data.get("post_stream")
+            if not isinstance(post_stream, dict):
+                return unavailable
+            posts = post_stream.get("posts")
+            if not isinstance(posts, list):
+                return unavailable
+            target_post = _find_target_post(posts, post_id=None, kind=kind)
     except Exception as exc:
         status = _status_from_exception(exc)
         is_challenge = _is_challenge_exception(exc)
@@ -465,29 +603,37 @@ def get_post_like_state_via_http(
             challenge_blocked=is_challenge,
         )
 
-    posts = data.get("post_stream", {}).get("posts", [])
-    if not isinstance(posts, list):
-        return PostLikeState(already_liked=False, likeable=False, status_code=200, resolved_post_id=post_id)
+    if not isinstance(target_post, dict):
+        return unavailable
+    resolved_post_id = _safe_int(target_post.get("id"))
+    if resolved_post_id is None or (post_id is not None and resolved_post_id != post_id):
+        return unavailable
+    if _safe_int(target_post.get("topic_id")) != topic_id:
+        return unavailable
+    post_number = _safe_int(target_post.get("post_number"))
+    if post_number is None or (kind == "topic") != (post_number == 1):
+        return unavailable
+    author = target_post.get("username")
+    if not isinstance(author, str) or not author.strip():
+        return unavailable
+    if expected_username is not None and author.casefold() != expected_username.casefold():
+        return unavailable
+    if actor_username and author.casefold() == actor_username.casefold():
+        return unavailable
 
-    target_post = _find_target_post(posts, post_id=post_id, kind=kind)
-    if not target_post:
-        return PostLikeState(already_liked=False, likeable=False, status_code=200, resolved_post_id=post_id)
-
-    resolved_post_id = _safe_int(target_post.get("id")) or post_id
-    author = str(target_post.get("username") or "")
-    if actor_username and author and author.casefold() == actor_username.casefold():
-        return PostLikeState(already_liked=False, likeable=False, status_code=200, resolved_post_id=resolved_post_id)
-
-    for action in target_post.get("actions_summary", []) or []:
-        if action.get("id") != 2:
-            continue
-        return PostLikeState(
-            already_liked=bool(action.get("acted")),
-            likeable=bool(action.get("can_act")) and not bool(action.get("acted")),
-            status_code=200,
-            resolved_post_id=resolved_post_id,
-        )
-    return PostLikeState(already_liked=False, likeable=False, status_code=200, resolved_post_id=resolved_post_id)
+    actions = target_post.get("actions_summary")
+    if not isinstance(actions, list):
+        return unavailable
+    like_actions = [action for action in actions if isinstance(action, dict) and _safe_int(action.get("id")) == 2]
+    if len(like_actions) != 1:
+        return unavailable
+    action = like_actions[0]
+    return PostLikeState(
+        already_liked=action.get("acted") is True,
+        likeable=action.get("can_act") is True and action.get("acted", False) is False,
+        status_code=200,
+        resolved_post_id=resolved_post_id,
+    )
 
 
 def run_mutual_like_pass(
@@ -558,12 +704,14 @@ def _base_artifact(slot_alias: str, candidate: MutualLikeCandidate) -> dict:
 
 
 def _find_target_post(posts: list[dict], *, post_id: int | None, kind: str) -> dict | None:
-    if post_id is not None:
-        for post in posts:
+    for post in posts:
+        if not isinstance(post, dict):
+            continue
+        if post_id is not None:
             if _safe_int(post.get("id")) == post_id:
                 return post
-    if kind == "topic" and posts:
-        return posts[0]
+        elif kind == "topic" and _safe_int(post.get("post_number")) == 1:
+            return post
     return None
 
 
@@ -583,10 +731,13 @@ def _as_utc(value: datetime) -> datetime:
 
 
 def _safe_int(value) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        return None
     try:
-        return int(value)
+        parsed = int(value)
     except (TypeError, ValueError):
         return None
+    return parsed if parsed > 0 else None
 
 
 def _status_from_exception(exc: Exception) -> int:
