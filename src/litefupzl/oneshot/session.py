@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import platform
 import shutil
@@ -290,6 +291,28 @@ class _TimingsRateLimitPause(Exception):
     """Interrupt active work while the same browser is rate-limited."""
 
 
+class _MutualLikeGlobalRateLimitPause(Exception):
+    """Interrupt foreground reading while a shared API rate limit is active."""
+
+
+async def _run_until_mutual_like_global_rate_limit(operation, pause_event: asyncio.Event, *, page):
+    work = asyncio.ensure_future(operation)
+    pause = asyncio.create_task(pause_event.wait())
+    try:
+        if not pause_event.is_set():
+            await asyncio.wait({work, pause}, return_when=asyncio.FIRST_COMPLETED)
+        if pause_event.is_set() and not work.done():
+            work.cancel()
+            await asyncio.wait_for(safe_goto(page, "about:blank"), timeout=10)
+            raise _MutualLikeGlobalRateLimitPause
+        return await work
+    finally:
+        for task in (work, pause):
+            if not task.done() and not task.cancelling():
+                task.cancel()
+        await asyncio.gather(work, pause, return_exceptions=True)
+
+
 async def _run_until_timings_rate_limit(operation, tracker: TopicTimingsTracker, *, page):
     work = asyncio.ensure_future(operation)
     rate_limit = asyncio.create_task(tracker.wait_for_rate_limit())
@@ -542,6 +565,9 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
     mutual_like_users: list[str] = []
     mutual_like_prefetch_interrupted = False
     prefetch_deadline = slot_start + (duration_seconds / 2) - _ONESHOT_MUTUAL_LIKE_PREFETCH_RESERVE_SECONDS
+    mutual_like_global_pause_until = 0.0
+    mutual_like_global_pause_event = asyncio.Event()
+    event_loop = asyncio.get_running_loop()
 
     def stop_background_requests() -> None:
         nonlocal mutual_like_prefetch_interrupted
@@ -549,6 +575,19 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
             mutual_like_prefetch_interrupted = True
         mutual_like_prefetch_stop.set()
         mutual_like_stop.set()
+
+    def handle_mutual_like_global_rate_limit(delay_seconds: float) -> bool:
+        """Coordinate a read-only HTTP limit with the foreground browser loop."""
+        nonlocal mutual_like_global_pause_until
+        if delay_seconds < 0 or not math.isfinite(delay_seconds):
+            return False
+        mutual_like_global_pause_until = max(
+            mutual_like_global_pause_until,
+            time.monotonic() + delay_seconds,
+        )
+        recorder.emit(slot.slot_alias, "mutual-like-prefetch", "backoff", code="HTTP_429")
+        event_loop.call_soon_threadsafe(mutual_like_global_pause_event.set)
+        return True
 
     def start_mutual_like_prefetch() -> asyncio.Task:
         recorder.emit(
@@ -561,6 +600,7 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
                 user_agent=browser_user_agent, browser_context=context,
                 http_session=http_session, http_lock=http_lock, stop_event=mutual_like_prefetch_stop,
                 deadline=prefetch_deadline, slot_alias=slot.slot_alias,
+                on_rate_limit=handle_mutual_like_global_rate_limit,
             )
         )
 
@@ -850,6 +890,21 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
         topic_urls = {topic.id: topic.url for topic in topic_list}
 
         while time.monotonic() < deadline:
+            if mutual_like_global_pause_until > time.monotonic():
+                mutual_like_global_pause_event.clear()
+                await asyncio.wait_for(safe_goto(main_page, "about:blank"), timeout=10)
+                while True:
+                    remaining_pause = mutual_like_global_pause_until - time.monotonic()
+                    if remaining_pause <= 0:
+                        break
+                    remaining_slot = deadline - time.monotonic()
+                    if remaining_slot <= 0:
+                        break
+                    await asyncio.sleep(min(1.0, remaining_pause, remaining_slot))
+                if time.monotonic() >= deadline:
+                    break
+            else:
+                mutual_like_global_pause_event.clear()
             if mutual_like_prefetch_task is not None and mutual_like_prefetch_task.done():
                 try:
                     mutual_like_prefetch_result = mutual_like_prefetch_task.result()
@@ -1003,26 +1058,32 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
                         result.new_topic_target - result.new_topics_confirmed,
                     )
                     initial_pages, max_pages = _topic_prefetch_page_range(config)
-                    refill = await _run_until_timings_rate_limit(
-                        _build_topic_queue(
-                            slot_cookies,
-                            config,
-                            pages=initial_pages if remaining_target else 1,
-                            max_pages=max_pages if remaining_target else 1,
-                            minimum_unseen_topics=remaining_target,
-                            user_agent=browser_user_agent,
-                            browser_context=context,
-                            http_session=http_session,
-                            http_lock=http_lock,
-                            json_page=json_page,
+                    refill = await _run_until_mutual_like_global_rate_limit(
+                        _run_until_timings_rate_limit(
+                            _build_topic_queue(
+                                slot_cookies,
+                                config,
+                                pages=initial_pages if remaining_target else 1,
+                                max_pages=max_pages if remaining_target else 1,
+                                minimum_unseen_topics=remaining_target,
+                                user_agent=browser_user_agent,
+                                browser_context=context,
+                                http_session=http_session,
+                                http_lock=http_lock,
+                                json_page=json_page,
+                            ),
+                            timings_tracker,
+                            page=main_page,
                         ),
-                        timings_tracker,
+                        mutual_like_global_pause_event,
                         page=main_page,
                     )
                     refill.sort(key=lambda topic: not _is_countable_new_topic(topic))
                     _append_unique_topics(topic_list, refill)
                     topic_urls.update((topic.id, topic.url) for topic in refill)
                 except _TimingsRateLimitPause:
+                    continue
+                except _MutualLikeGlobalRateLimitPause:
                     continue
                 except Exception:
                     result.warning_codes.append(WarningCode.TOPIC_FETCH_FAILED.value)
@@ -1059,9 +1120,13 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
 
             timings_tracker.prepare(topic.id)
             try:
-                read_completed, read_failure_code = await _run_until_timings_rate_limit(
-                    _read_topic_before_deadline(main_page, topic.url, topic_deadline),
-                    timings_tracker, page=main_page,
+                read_completed, read_failure_code = await _run_until_mutual_like_global_rate_limit(
+                    _run_until_timings_rate_limit(
+                        _read_topic_before_deadline(main_page, topic.url, topic_deadline),
+                        timings_tracker, page=main_page,
+                    ),
+                    mutual_like_global_pause_event,
+                    page=main_page,
                 )
                 if read_completed:
                     result.read_ok = True
@@ -1073,6 +1138,10 @@ async def run_slot_session(slot: SlotConfig, config, recorder: PublicRecorder) -
             except _TimingsRateLimitPause:
                 # Re-enter through the slot-level recovery path so prefetch and
                 # execution are drained before any retry or cooldown sleep.
+                visited.discard(topic.id)
+                topic_index -= 1
+                continue
+            except _MutualLikeGlobalRateLimitPause:
                 visited.discard(topic.id)
                 topic_index -= 1
                 continue
@@ -3225,6 +3294,7 @@ async def _prefetch_mutual_like_candidates(
     stop_event: Event,
     deadline: float,
     slot_alias: str,
+    on_rate_limit=None,
 ) -> MutualLikePreparation:
     """Prefetch bounded mutual-like candidates in one throttled HTTP worker."""
     return await _run_http_with_cookie_sync(
@@ -3242,6 +3312,7 @@ async def _prefetch_mutual_like_candidates(
         cooperative_cancel=True,
         lock=http_lock,
         stop_event=stop_event,
+        on_rate_limit=on_rate_limit,
     )
 
 

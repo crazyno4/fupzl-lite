@@ -7,15 +7,17 @@ artifacts produced by this module.
 
 from __future__ import annotations
 
+import math
 import re
 import time
 from collections import deque
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from threading import Event
 
 from litefupzl.discourse.http_bypass import (
+    HttpStatusError,
     fetch_user_actions_via_http,
     get_post_detail_via_http,
     get_topic_detail_via_http,
@@ -30,6 +32,7 @@ LOOKBACK_DAYS = 30
 _PAGE_SIZE = 30
 _MAX_USER_ACTION_PAGES = 20
 _BLOCKING_STATUS_CODES = {403, 429}
+_HTTP_RATE_LIMIT_DEFAULT_WAIT_SECONDS = 65.0
 _MAX_CANDIDATES_INSPECTED_PER_TARGET = 2 * _PAGE_SIZE * _MAX_USER_ACTION_PAGES
 
 
@@ -103,6 +106,7 @@ def collect_candidates_for_target(
     stop_event: Event | None = None,
     request_gate=None,
     max_candidates: int | None = None,
+    on_rate_limit: Callable[[HttpStatusError], bool] | None = None,
 ) -> list[MutualLikeCandidate]:
     """Fetch recent replies and topic first-post candidates for one target."""
     if max_candidates is not None and max_candidates <= 0:
@@ -119,6 +123,7 @@ def collect_candidates_for_target(
         http_session=http_session,
         stop_event=stop_event,
         request_gate=request_gate,
+        on_rate_limit=on_rate_limit,
     ):
         candidates.extend(page)
         if max_candidates is not None and len(candidates) >= max_candidates:
@@ -143,6 +148,7 @@ def _iter_candidate_pages_for_target(
     http_session=None,
     stop_event: Event | None = None,
     request_gate=None,
+    on_rate_limit: Callable[[HttpStatusError], bool] | None = None,
 ) -> Generator[list[MutualLikeCandidate], None, str | None]:
     """Yield bounded pages with replies and topic first-posts interleaved."""
     reference_now = _as_utc(now or datetime.now(timezone.utc))
@@ -170,6 +176,7 @@ def _iter_candidate_pages_for_target(
                 offset=page_index * _PAGE_SIZE,
                 user_agent=user_agent,
                 **({"http_session": http_session} if http_session is not None else {}),
+                **({"on_rate_limit": on_rate_limit} if on_rate_limit is not None else {}),
             )
             if not actions:
                 active_feeds.remove((action_filter, kind))
@@ -245,6 +252,7 @@ def prepare_mutual_like_candidates(
     deadline: float | None = None,
     request_interval_seconds: float = 0.0,
     max_candidates_per_target: int = _MAX_CANDIDATES_INSPECTED_PER_TARGET,
+    on_rate_limit: Callable[[float], bool] | None = None,
 ) -> MutualLikePreparation:
     """Discover and inspect bounded candidates without sending likes.
 
@@ -308,6 +316,38 @@ def prepare_mutual_like_candidates(
         last_request_at = time.monotonic()
         return True
 
+    def retry_read_after_rate_limit(error: HttpStatusError) -> bool:
+        nonlocal scan_stop_reason
+        if error.challenge_blocked:
+            return False
+        delay = error.retry_after_seconds
+        if delay is None or not math.isfinite(delay) or delay < 0:
+            delay = _HTTP_RATE_LIMIT_DEFAULT_WAIT_SECONDS
+        retry_at = time.monotonic() + delay
+        if stop_event is not None and stop_event.is_set():
+            scan_stop_reason = "cancelled"
+            return False
+        if error.rate_limit_scope != "endpoint":
+            if on_rate_limit is None:
+                return False
+            try:
+                if not on_rate_limit(delay):
+                    if stop_event is not None and stop_event.is_set():
+                        scan_stop_reason = "cancelled"
+                    return False
+            except Exception:
+                return False
+        if deadline is not None and retry_at >= deadline:
+            return False
+        while time.monotonic() < retry_at:
+            wait_seconds = min(60.0, retry_at - time.monotonic())
+            if stop_event is None:
+                time.sleep(wait_seconds)
+            elif stop_event.wait(wait_seconds):
+                scan_stop_reason = "cancelled"
+                return False
+        return request_gate()
+
     targets = deque()
     candidate_queues: dict[str, deque[MutualLikeCandidate]] = {}
     prepared_counts: dict[str, int] = {}
@@ -326,6 +366,7 @@ def prepare_mutual_like_candidates(
             http_session=http_session,
             stop_event=stop_event,
             request_gate=request_gate,
+            on_rate_limit=retry_read_after_rate_limit,
         )
         targets.append((username, target_alias, iter(pages)))
         candidate_queues[target_alias] = deque()
@@ -364,6 +405,9 @@ def prepare_mutual_like_candidates(
                 record_incomplete_scan(target_alias, "page_limit")
             continue
         except Exception as exc:
+            if scan_stop_reason is not None:
+                record_incomplete_scan(target_alias, scan_stop_reason)
+                return preparation
             status = _status_from_exception(exc)
             is_challenge = _is_challenge_exception(exc)
             artifact = {
@@ -408,6 +452,7 @@ def prepare_mutual_like_candidates(
             expected_username=username,
             user_agent=user_agent,
             request_gate=request_gate,
+            on_rate_limit=retry_read_after_rate_limit,
             **({"http_session": http_session} if http_session is not None else {}),
         )
         if scan_stop_reason is not None:
@@ -552,6 +597,7 @@ def get_post_like_state_via_http(
     user_agent: str | None = None,
     http_session=None,
     request_gate=None,
+    on_rate_limit: Callable[[HttpStatusError], bool] | None = None,
 ) -> PostLikeState:
     """Inspect the exact candidate and verify its identity before liking."""
     unavailable = PostLikeState(already_liked=False, likeable=False, status_code=200)
@@ -572,6 +618,7 @@ def get_post_like_state_via_http(
                 post_id,
                 user_agent=user_agent,
                 **({"http_session": http_session} if http_session is not None else {}),
+                **({"on_rate_limit": on_rate_limit} if on_rate_limit is not None else {}),
             )
         else:
             data = get_topic_detail_via_http(
@@ -581,6 +628,7 @@ def get_post_like_state_via_http(
                 slug=topic_slug,
                 user_agent=user_agent,
                 **({"http_session": http_session} if http_session is not None else {}),
+                **({"on_rate_limit": on_rate_limit} if on_rate_limit is not None else {}),
             )
             if not isinstance(data, dict) or _safe_int(data.get("id")) != topic_id:
                 return unavailable
@@ -748,6 +796,8 @@ def _status_from_exception(exc: Exception) -> int:
 
 
 def _is_challenge_exception(exc: Exception) -> bool:
+    if getattr(exc, "challenge_blocked", False):
+        return True
     lowered = str(exc).lower()
     return (
         "cloudflare" in lowered

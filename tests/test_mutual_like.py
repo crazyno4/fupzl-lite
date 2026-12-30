@@ -1355,3 +1355,338 @@ def test_execution_stops_on_csrf_cancellation_and_preserves_completed_likes(monk
     assert result.artifacts[-1]["skip_reason"] == "cancelled"
     assert result.artifacts[-1]["status_code"] == 0
     assert result.artifacts[-1]["stopped"] is True
+
+
+@pytest.mark.parametrize(("header", "expected"), [
+    ("7", 7.0), ("0", 0.0), (" 12 ", 12.0),
+    (None, None), ("invalid", None), ("-1", None), ("NaN", None),
+    ("9" * 400, float("inf")),
+])
+def test_http_status_error_retains_retry_after_without_response_content(monkeypatch, header, expected):
+    from types import SimpleNamespace
+
+    from litefupzl.discourse import http_bypass
+
+    headers = {} if header is None else {"Retry-After": header}
+    response = SimpleNamespace(
+        status_code=429, headers=headers, text="sensitive-response-content",
+        json=lambda: {"error_type": "rate_limit", "errors": ["sensitive-response-content"]},
+    )
+    error = http_bypass._http_status_error(response)
+
+    assert isinstance(error, RuntimeError)
+    assert error.status_code == 429
+    assert error.retry_after_seconds == expected
+    assert error.rate_limit_scope == "endpoint"
+    assert str(error) == "HTTP 429"
+    assert "sensitive" not in repr(vars(error))
+
+
+def test_http_status_error_honors_retry_after_http_date(monkeypatch):
+    from email.utils import format_datetime
+    from types import SimpleNamespace
+
+    from litefupzl.discourse import http_bypass
+
+    monkeypatch.setattr(http_bypass.time, "time", lambda: 1000.0)
+    response = SimpleNamespace(
+        status_code=429, text="", json=lambda: {},
+        headers={"Retry-After": format_datetime(datetime.fromtimestamp(1070, tz=timezone.utc), usegmt=True)},
+    )
+
+    assert http_bypass._http_status_error(response).retry_after_seconds == 70
+
+
+@pytest.mark.parametrize(("error_code", "payload", "expected"), [
+    ("ip_60_secs_limit", {}, "global"),
+    ("user_10_secs_limit", {}, "global"),
+    ("user_assets_10_secs_limit", {}, "global"),
+    (None, {"error_type": "rate_limit"}, "endpoint"),
+    ("unknown-limit", {"error_type": "rate_limit"}, "unknown"),
+    (None, {}, "unknown"),
+])
+def test_http_status_error_distinguishes_global_and_endpoint_limits(error_code, payload, expected):
+    from types import SimpleNamespace
+
+    from litefupzl.discourse import http_bypass
+
+    headers = {"rEtRy-AfTeR": "7"}
+    if error_code is not None:
+        headers["Discourse-Rate-Limit-Error-Code"] = error_code
+    error = http_bypass._http_status_error(SimpleNamespace(
+        status_code=429, headers=headers, text="", json=lambda: payload,
+    ))
+
+    assert error.rate_limit_scope == expected
+    assert error.retry_after_seconds == 7
+
+
+@pytest.mark.parametrize("failure_kind", ["forbidden", "challenge", "exhausted", "no_handler"])
+def test_fetch_json_retry_bound_and_terminal_failures(monkeypatch, failure_kind):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from litefupzl.discourse import http_bypass
+
+    status = 403 if failure_kind == "forbidden" else 429
+    headers = {"Retry-After": "0"}
+    if failure_kind == "challenge":
+        headers["cf-mitigated"] = "challenge"
+    requests = []
+
+    def request(*args, **kwargs):
+        requests.append(1)
+        return SimpleNamespace(status_code=status, headers=headers, text="", json=lambda: {})
+
+    handler = Mock(return_value=True)
+    monkeypatch.setattr(http_bypass, "_request_preserving_login_cookie", request)
+    monkeypatch.setattr(http_bypass, "_normalize_login_cookie_after_response", Mock())
+    with pytest.raises(http_bypass.HttpStatusError):
+        http_bypass.fetch_json(
+            [], "https://forum.example/posts/101.json", http_session=SimpleNamespace(headers={}),
+            on_rate_limit=None if failure_kind == "no_handler" else handler,
+        )
+
+    assert len(requests) == (3 if failure_kind == "exhausted" else 1)
+    assert handler.call_count == (2 if failure_kind == "exhausted" else 0)
+
+
+@pytest.mark.parametrize("limited_request", ["reply_feed", "topic_feed", "post_detail"])
+def test_preparation_recovers_read_only_429_without_losing_page_or_prepared_queue(monkeypatch, limited_request):
+    from types import SimpleNamespace
+    from urllib.parse import parse_qs, urlsplit
+    from unittest.mock import Mock
+
+    from litefupzl.actions import mutual_like
+    from litefupzl.discourse import http_bypass
+
+    now = datetime(2026, 5, 28, tzinfo=timezone.utc)
+    clock = [100.0]
+    requests = []
+    rate_limited = False
+
+    def sleep(seconds):
+        clock[0] += seconds
+
+    def request(session, method, url, **kwargs):
+        nonlocal rate_limited
+        assert method == "get"
+        parsed = urlsplit(url)
+        action_filter = parse_qs(parsed.query).get("filter", [None])[0]
+        key = (parsed.path, action_filter)
+        requests.append((key, clock[0]))
+        is_limited = (
+            (limited_request == "reply_feed" and action_filter == "5")
+            or (limited_request == "topic_feed" and action_filter == "4")
+            or (limited_request == "post_detail" and parsed.path == "/posts/102.json")
+        )
+        if is_limited and not rate_limited:
+            rate_limited = True
+            return SimpleNamespace(
+                status_code=429, headers={"Retry-After": "7"}, text="",
+                json=lambda: {"error_type": "rate_limit"},
+            )
+        if action_filter == "5":
+            payload = {"user_actions": [
+                {"post_id": post_id, "topic_id": 111, "created_at": now.isoformat()}
+                for post_id in (101, 102)
+            ]}
+        elif action_filter == "4":
+            payload = {"user_actions": []}
+        else:
+            payload = {
+                "id": int(parsed.path.split("/")[-1].removesuffix(".json")),
+                "topic_id": 111, "post_number": 45, "username": "alice",
+                "actions_summary": [{"id": 2, "can_act": True}],
+            }
+        return SimpleNamespace(status_code=200, headers={}, text="", json=lambda: payload)
+
+    monkeypatch.setattr(mutual_like.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(mutual_like.time, "sleep", sleep)
+    monkeypatch.setattr(http_bypass, "_request_preserving_login_cookie", request)
+    monkeypatch.setattr(http_bypass, "_normalize_login_cookie_after_response", Mock())
+    preparation = mutual_like.prepare_mutual_like_candidates(
+        [], "https://forum.example", ["alice"], actor_username="reader", slot_alias="slot-001",
+        now=now, deadline=200, request_interval_seconds=2, http_session=SimpleNamespace(headers={}),
+    )
+
+    assert [item.candidate.post_id for item in preparation.prepared_candidates] == [101, 102]
+    assert preparation.stopped is False
+    assert preparation.warning_code is None
+    assert len(requests) == 5
+    repeated = [(first, second) for first, second in zip(requests, requests[1:]) if first[0] == second[0]]
+    assert len(repeated) == 1
+    assert repeated[0][1][1] - repeated[0][0][1] >= 7
+    assert all(second[1] - first[1] >= 2 for first, second in zip(requests, requests[1:]))
+
+
+@pytest.mark.parametrize("use_callback", [False, True])
+def test_global_read_limit_requires_browser_pause_callback(monkeypatch, use_callback):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from litefupzl.actions import mutual_like
+    from litefupzl.discourse import http_bypass
+
+    now = datetime(2026, 5, 28, tzinfo=timezone.utc)
+    clock = [100.0]
+    requests = []
+    callbacks = []
+    browser_paused = [False]
+
+    def pause_browser(delay):
+        callbacks.append(delay)
+        browser_paused[0] = True
+        clock[0] += delay
+        return True
+
+    def request(*args, **kwargs):
+        requests.append(clock[0])
+        if len(requests) == 1:
+            return SimpleNamespace(
+                status_code=429, headers={"Retry-After": "7", "Discourse-Rate-Limit-Error-Code": "user_60_secs_limit"},
+                text="", json=lambda: {},
+            )
+        assert browser_paused[0] is True
+        return SimpleNamespace(status_code=200, headers={}, text="", json=lambda: {"user_actions": []})
+
+    monkeypatch.setattr(mutual_like.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(http_bypass, "_request_preserving_login_cookie", request)
+    monkeypatch.setattr(http_bypass, "_normalize_login_cookie_after_response", Mock())
+    preparation = mutual_like.prepare_mutual_like_candidates(
+        [], "https://forum.example", ["alice"], actor_username="reader", slot_alias="slot-001",
+        now=now, deadline=200, http_session=SimpleNamespace(headers={}),
+        on_rate_limit=pause_browser if use_callback else None,
+    )
+
+    assert callbacks == ([7] if use_callback else [])
+    assert requests == ([100.0, 107.0, 107.0] if use_callback else [100.0])
+    assert preparation.stopped is (not use_callback)
+
+
+@pytest.mark.parametrize("failure", ["long_retry_after", "malformed_retry_after", "oversized_retry_after", "repeated_429", "cancelled_wait"])
+def test_read_retry_failures_remain_bounded_and_preserve_safety(monkeypatch, failure):
+    from types import SimpleNamespace
+    from urllib.parse import parse_qs, urlsplit
+    from unittest.mock import Mock
+
+    from litefupzl.actions import mutual_like
+    from litefupzl.discourse import http_bypass
+
+    now = datetime(2026, 5, 28, tzinfo=timezone.utc)
+    clock = [100.0]
+    requests = []
+    waits = []
+
+    class StopEvent:
+        cancelled = False
+
+        def is_set(self):
+            return self.cancelled
+
+        def wait(self, seconds):
+            waits.append(seconds)
+            clock[0] += seconds
+            self.cancelled = True
+            return True
+
+    stop_event = StopEvent() if failure == "cancelled_wait" else None
+
+    def sleep(seconds):
+        waits.append(seconds)
+        clock[0] += seconds
+
+    def request(session, method, url, **kwargs):
+        parsed = urlsplit(url)
+        action_filter = parse_qs(parsed.query).get("filter", [None])[0]
+        requests.append((parsed.path, clock[0]))
+        if action_filter == "5":
+            payload = {"user_actions": [
+                {"post_id": post_id, "topic_id": 111, "created_at": now.isoformat()}
+                for post_id in (101, 102)
+            ]}
+        elif action_filter == "4":
+            payload = {"user_actions": []}
+        elif parsed.path == "/posts/101.json":
+            payload = {
+                "id": 101, "topic_id": 111, "post_number": 45, "username": "alice",
+                "actions_summary": [{"id": 2, "can_act": True}],
+            }
+        else:
+            retry_after = {
+                "long_retry_after": "200",
+                "malformed_retry_after": "invalid",
+                "oversized_retry_after": "9" * 400,
+            }.get(failure, "7")
+            return SimpleNamespace(
+                status_code=429, headers={"Retry-After": retry_after}, text="",
+                json=lambda: {"error_type": "rate_limit"},
+            )
+        return SimpleNamespace(status_code=200, headers={}, text="", json=lambda: payload)
+
+    monkeypatch.setattr(mutual_like.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(mutual_like.time, "sleep", sleep)
+    monkeypatch.setattr(http_bypass, "_request_preserving_login_cookie", request)
+    monkeypatch.setattr(http_bypass, "_normalize_login_cookie_after_response", Mock())
+    preparation = mutual_like.prepare_mutual_like_candidates(
+        [], "https://forum.example", ["alice"], actor_username="reader", slot_alias="slot-001",
+        now=now, deadline=200, http_session=SimpleNamespace(headers={}), stop_event=stop_event,
+    )
+
+    assert [item.candidate.post_id for item in preparation.prepared_candidates] == [101]
+    assert preparation.stopped is True
+    detail_requests = [entry for entry in requests if entry[0] == "/posts/102.json"]
+    assert len(detail_requests) == (
+        3 if failure == "repeated_429"
+        else 2 if failure in {"malformed_retry_after", "oversized_retry_after"}
+        else 1
+    )
+    if failure == "cancelled_wait":
+        assert preparation.artifacts[-1]["skip_reason"] == "cancelled"
+    else:
+        assert preparation.warning_code == "MUTUAL_LIKE_RATE_LIMITED"
+        assert preparation.artifacts[-1]["skip_reason"] == "rate_limited"
+    assert waits == (
+        [7, 7] if failure == "repeated_429"
+        else [7] if failure == "cancelled_wait"
+        else [60, 5] if failure in {"malformed_retry_after", "oversized_retry_after"}
+        else [60] if failure == "cancelled_wait"
+        else []
+    )
+
+
+def test_global_read_callback_cannot_retry_before_advertised_wait(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from litefupzl.actions import mutual_like
+    from litefupzl.discourse import http_bypass
+
+    clock = [100.0]
+    requests = []
+    waits = []
+    callback = Mock(return_value=True)
+
+    def sleep(seconds):
+        waits.append(seconds)
+        clock[0] += seconds
+
+    def request(*args, **kwargs):
+        requests.append(clock[0])
+        if len(requests) == 1:
+            return SimpleNamespace(status_code=429, headers={"Retry-After": "7"}, text="", json=lambda: {})
+        return SimpleNamespace(status_code=200, headers={}, text="", json=lambda: {"user_actions": []})
+
+    monkeypatch.setattr(mutual_like.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(mutual_like.time, "sleep", sleep)
+    monkeypatch.setattr(http_bypass, "_request_preserving_login_cookie", request)
+    monkeypatch.setattr(http_bypass, "_normalize_login_cookie_after_response", Mock())
+    preparation = mutual_like.prepare_mutual_like_candidates(
+        [], "https://forum.example", ["alice"], actor_username="reader", slot_alias="slot-001",
+        http_session=SimpleNamespace(headers={}), deadline=200, on_rate_limit=callback,
+    )
+
+    callback.assert_called_once_with(7)
+    assert waits == [7]
+    assert requests == [100, 107, 107]
+    assert preparation.stopped is False

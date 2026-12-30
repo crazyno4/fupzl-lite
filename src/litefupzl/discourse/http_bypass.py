@@ -6,8 +6,11 @@ import html as html_lib
 import json
 import math
 import re
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from http.cookies import SimpleCookie
 from http.cookiejar import Cookie
 from threading import Event
@@ -38,6 +41,60 @@ class PostActionResult:
     status_code: int
     detail: str = ""
     cancelled: bool = False
+
+
+class HttpStatusError(RuntimeError):
+    """Retain public-safe response metadata for bounded read-only retries."""
+
+    def __init__(
+        self,
+        status_code: int,
+        *,
+        retry_after_seconds: float | None = None,
+        rate_limit_scope: str = "unknown",
+        challenge_blocked: bool = False,
+    ) -> None:
+        super().__init__(f"HTTP {status_code}")
+        self.status_code = status_code
+        self.retry_after_seconds = retry_after_seconds
+        self.rate_limit_scope = rate_limit_scope
+        self.challenge_blocked = challenge_blocked
+
+
+def _http_status_error(response) -> HttpStatusError:
+    headers = {name.lower(): str(value) for name, value in response.headers.items()}
+    challenge_blocked = headers.get("cf-mitigated", "").lower() == "challenge" or _is_cf_blocked_text(response.text)
+    retry_after_seconds = None
+    rate_limit_scope = "unknown"
+    if response.status_code == 429:
+        retry_after = headers.get("retry-after", "").strip()
+        try:
+            if retry_after.isascii() and retry_after.isdigit():
+                retry_after_seconds = float(retry_after)
+            else:
+                retry_at = parsedate_to_datetime(retry_after)
+                if retry_at.tzinfo is None:
+                    retry_at = retry_at.replace(tzinfo=timezone.utc)
+                retry_after_seconds = max(0.0, retry_at.timestamp() - time.time())
+        except (TypeError, ValueError, OverflowError):
+            pass
+
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = None
+        error_code = headers.get("discourse-rate-limit-error-code", "")
+        if re.fullmatch(r"(?:ip|user|health_check)(?:_assets)?_(?:10|60)_secs_limit", error_code):
+            rate_limit_scope = "global"
+        elif isinstance(payload, dict) and payload.get("error_type") == "rate_limit" and not error_code:
+            rate_limit_scope = "endpoint"
+
+    return HttpStatusError(
+        response.status_code,
+        retry_after_seconds=retry_after_seconds,
+        rate_limit_scope=rate_limit_scope,
+        challenge_blocked=challenge_blocked,
+    )
 
 
 def _clean_user_agent(user_agent: str | None) -> str | None:
@@ -515,6 +572,7 @@ def fetch_json(
     referer: str | None = None,
     user_agent: str | None = None,
     http_session: requests.Session | None = None,
+    on_rate_limit: Callable[[HttpStatusError], bool] | None = None,
 ) -> dict:
     """Fetch a JSON endpoint via curl_cffi using authenticated cookies."""
     session = _session_for_request(
@@ -524,16 +582,26 @@ def fetch_json(
         user_agent=user_agent,
         http_session=http_session,
     )
-    response = _request_preserving_login_cookie(
-        session,
-        "get",
-        url,
-        impersonate=_impersonate_for_user_agent(user_agent),
-        timeout=20,
-    )
-    _normalize_login_cookie_after_response(session, response)
-    if response.status_code != 200:
-        raise RuntimeError(f"HTTP {response.status_code} for {url}")
+    for attempt in range(3):
+        response = _request_preserving_login_cookie(
+            session,
+            "get",
+            url,
+            impersonate=_impersonate_for_user_agent(user_agent),
+            timeout=20,
+        )
+        _normalize_login_cookie_after_response(session, response)
+        if response.status_code == 200:
+            break
+        error = _http_status_error(response)
+        if (
+            error.status_code != 429
+            or error.challenge_blocked
+            or attempt >= 2
+            or on_rate_limit is None
+            or not on_rate_limit(error)
+        ):
+            raise error
     try:
         return response.json()
     except ValueError as exc:
@@ -907,6 +975,7 @@ def fetch_user_actions_via_http(
     offset: int = 0,
     user_agent: str | None = None,
     http_session: requests.Session | None = None,
+    on_rate_limit: Callable[[HttpStatusError], bool] | None = None,
 ) -> list[dict]:
     """Fetch one page of a user's Discourse action feed."""
     query = urlencode(
@@ -922,6 +991,7 @@ def fetch_user_actions_via_http(
         referer=base_url,
         user_agent=user_agent,
         **_http_session_kwargs(http_session),
+        **({"on_rate_limit": on_rate_limit} if on_rate_limit is not None else {}),
     )
     actions = data.get("user_actions", [])
     return actions if isinstance(actions, list) else []
@@ -934,6 +1004,7 @@ def get_post_detail_via_http(
     *,
     user_agent: str | None = None,
     http_session: requests.Session | None = None,
+    on_rate_limit: Callable[[HttpStatusError], bool] | None = None,
 ) -> dict:
     """Fetch one exact post using the authenticated HTTP session."""
     return fetch_json(
@@ -942,6 +1013,7 @@ def get_post_detail_via_http(
         referer=base_url,
         user_agent=user_agent,
         **_http_session_kwargs(http_session),
+        **({"on_rate_limit": on_rate_limit} if on_rate_limit is not None else {}),
     )
 
 
@@ -953,6 +1025,7 @@ def get_topic_detail_via_http(
     slug: str = "topic",
     user_agent: str | None = None,
     http_session: requests.Session | None = None,
+    on_rate_limit: Callable[[HttpStatusError], bool] | None = None,
 ) -> dict:
     """Fetch topic detail JSON via curl_cffi."""
     topic_slug = slug or "topic"
@@ -964,4 +1037,5 @@ def get_topic_detail_via_http(
         referer=referer,
         user_agent=user_agent,
         **_http_session_kwargs(http_session),
+        **({"on_rate_limit": on_rate_limit} if on_rate_limit is not None else {}),
     )

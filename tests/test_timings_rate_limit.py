@@ -828,6 +828,62 @@ async def test_slot_recovers_real_429_but_preserves_hard_failure(slot_runtime, h
 
 
 @pytest.mark.asyncio
+async def test_global_http_limit_cancels_foreground_read_and_parks_page(monkeypatch):
+    from litefupzl.oneshot import session
+
+    pause_event = asyncio.Event()
+    navigations = []
+    operation_started = asyncio.Event()
+    operation_cancelled = asyncio.Event()
+
+    async def read():
+        operation_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            operation_cancelled.set()
+
+    async def goto(page, url):
+        navigations.append(url)
+
+    monkeypatch.setattr(session, "safe_goto", goto)
+    task = asyncio.create_task(session._run_until_mutual_like_global_rate_limit(
+        read(), pause_event, page=object(),
+    ))
+    await asyncio.wait_for(operation_started.wait(), timeout=1)
+    pause_event.set()
+
+    with pytest.raises(session._MutualLikeGlobalRateLimitPause):
+        await asyncio.wait_for(task, timeout=1)
+
+    assert operation_cancelled.is_set()
+    assert navigations == ["about:blank"]
+
+
+@pytest.mark.asyncio
+async def test_global_http_limit_does_not_discard_completed_read(monkeypatch):
+    from litefupzl.oneshot import session
+
+    pause_event = asyncio.Event()
+    navigations = []
+
+    async def goto(page, url):
+        navigations.append(url)
+
+    monkeypatch.setattr(session, "safe_goto", goto)
+    completed_read = asyncio.create_task(asyncio.sleep(0, result=(True, None)))
+    await completed_read
+    pause_event.set()
+
+    read_result = await session._run_until_mutual_like_global_rate_limit(
+        completed_read, pause_event, page=object(),
+    )
+
+    assert read_result == (True, None)
+    assert navigations == []
+
+
+@pytest.mark.asyncio
 async def test_slot_recovers_429_after_multiple_accepted_posts_and_keeps_same_page(slot_runtime, monkeypatch):
     from litefupzl.oneshot import session
 
