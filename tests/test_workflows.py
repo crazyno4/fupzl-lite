@@ -205,8 +205,14 @@ def test_warp_trace_ip_is_redacted_before_logs_and_artifacts():
         trace_lines = [line.strip() for line in raw.splitlines() if "cdn-cgi/trace" in line]
 
         assert trace_lines
-        assert all(sanitizer in line for line in trace_lines)
-        assert all("curl " in line and "warp" in line for line in trace_lines)
+        public_traces = [line for line in trace_lines if "curl " in line]
+        assert public_traces
+        assert all(sanitizer in line and "warp" in line for line in public_traces)
+
+    oneshot = load_workflow("oneshot.yml")
+    windows_connect = _step(oneshot, "oneshot", "Connect WARP and verify Windows egress")["run"]
+    assert 'if ($_ -match "^ip=") { "ip=<redacted>" } else { $_ }' in windows_connect
+    assert 'Tee-Object -FilePath "warp-trace.txt"' in windows_connect
 
 
 def test_cleanup_old_workflow_runs_keeps_pagination_and_retention():
@@ -311,6 +317,23 @@ def test_windows_oneshot_uses_pinned_dependencies_and_preserves_configured_proxy
     assert job["defaults"]["run"]["shell"] == "bash"
     for name in ("Install official Cloudflare WARP", "Connect WARP", "Start local HTTP proxy over WARP"):
         assert _step(workflow, "oneshot", name)["if"] == "runner.os == 'Linux'"
+    windows_install = _step(workflow, "oneshot", "Install official Cloudflare WARP on Windows")
+    windows_connect = _step(workflow, "oneshot", "Connect WARP and verify Windows egress")
+    assert windows_install["if"] == "runner.os == 'Windows'"
+    assert windows_install["shell"] == "pwsh"
+    assert "Cloudflare_WARP_Release-x64.msi" in windows_install["run"]
+    assert "if ($process.ExitCode -eq 3010)" in windows_install["run"]
+    assert "requires a reboot" in windows_install["run"]
+    assert "if ($process.ExitCode -ne 0)" in windows_install["run"]
+    assert windows_connect["if"] == "runner.os == 'Windows'"
+    assert windows_connect["shell"] == "pwsh"
+    assert "registration new" in windows_connect["run"]
+    assert "$warpCliPath connect" in windows_connect["run"]
+    assert "(?im)^\\s*(?:Status update:\\s*)?Connected\\s*$" in windows_connect["run"]
+    assert '"warp=on" -notin ($trace -split "\\r?\\n")' in windows_connect["run"]
+    assert '"ip=<redacted>"' in windows_connect["run"]
+    steps = _steps(workflow, "oneshot")
+    assert steps.index(windows_connect) < steps.index(_step(workflow, "oneshot", "Install dependencies"))
     install = _step(workflow, "oneshot", "Install dependencies")["run"]
     assert "python -m pip install --require-hashes --only-binary=:all: -r requirements-windows.lock" in install
     run_step = _step(workflow, "oneshot", "Run oneshot")

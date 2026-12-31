@@ -113,6 +113,64 @@ jobs:
           curl -fsSL https://www.cloudflare.com/cdn-cgi/trace | sed -E 's/^ip=.*/ip=<redacted>/' | tee warp-trace.txt
           grep -q 'warp=on' warp-trace.txt
 
+      - name: Install official Cloudflare WARP on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $installer = Join-Path $env:RUNNER_TEMP "Cloudflare_WARP_Release-x64.msi"
+          Invoke-WebRequest -Uri "https://1111-releases.cloudflareclient.com/windows/Cloudflare_WARP_Release-x64.msi" -OutFile $installer
+          $process = Start-Process -FilePath "msiexec.exe" -ArgumentList @("/i", $installer, "/qn", "/norestart") -Wait -PassThru
+          if ($process.ExitCode -eq 3010) {
+            throw "Cloudflare WARP installation requires a reboot, which is unavailable during this job"
+          }
+          if ($process.ExitCode -ne 0) {
+            throw "Cloudflare WARP MSI installation failed with exit code $($process.ExitCode)"
+          }
+
+      - name: Connect WARP and verify Windows egress
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $warpCli = Get-ChildItem -Path "$env:ProgramFiles\Cloudflare" -Filter "warp-cli.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($null -eq $warpCli) {
+            throw "warp-cli.exe was not found after installation"
+          }
+          $warpCliPath = $warpCli.FullName
+          & $warpCliPath registration new
+          if ($LASTEXITCODE -ne 0) {
+            throw "Cloudflare WARP registration failed with exit code $LASTEXITCODE"
+          }
+          & $warpCliPath connect
+          if ($LASTEXITCODE -ne 0) {
+            throw "Cloudflare WARP connect failed with exit code $LASTEXITCODE"
+          }
+          $connected = $false
+          for ($attempt = 0; $attempt -lt 12; $attempt++) {
+            Start-Sleep -Seconds 5
+            $status = (& $warpCliPath status 2>&1 | Out-String)
+            $status | Out-Host
+            if ($status -match "(?im)^\s*(?:Status update:\s*)?Connected\s*$") {
+              $connected = $true
+              break
+            }
+          }
+          if (-not $connected) {
+            throw "Cloudflare WARP did not reach Connected state"
+          }
+          $traceLines = @(& curl.exe --fail --silent --show-error --max-time 30 https://www.cloudflare.com/cdn-cgi/trace)
+          if ($LASTEXITCODE -ne 0) {
+            throw "Cloudflare trace request failed with exit code $LASTEXITCODE"
+          }
+          $trace = $traceLines -join "`n"
+          if ("warp=on" -notin ($trace -split "\r?\n")) {
+            throw "Cloudflare trace did not report warp=on"
+          }
+          $trace -split "\r?\n" | ForEach-Object {
+            if ($_ -match "^ip=") { "ip=<redacted>" } else { $_ }
+          } | Tee-Object -FilePath "warp-trace.txt"
+
       - name: Install dependencies
         run: |
           if [ -z "${LITEFUPZL_BROWSER:-}" ] || [ "$LITEFUPZL_BROWSER" = "auto" ]; then
