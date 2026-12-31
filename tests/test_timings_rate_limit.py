@@ -62,6 +62,16 @@ def test_retry_after_seconds_honors_http_date():
     assert _retry_after_seconds(header, now=1_100) == 0.0
 
 
+@pytest.mark.parametrize(
+    ("duration_seconds", "expected_deadline"),
+    [(60.0, 160.0), (600.0, 460.0), (2_400.0, 2_260.0)],
+)
+def test_foreground_deadline_reserves_cookie_checkpoint_tail(duration_seconds, expected_deadline):
+    from litefupzl.oneshot.session import _foreground_deadline
+
+    assert _foreground_deadline(100.0, duration_seconds) == expected_deadline
+
+
 def _observe(tracker, response):
     tracker.observe_request(response.request)
     tracker.observe_response(response)
@@ -1013,10 +1023,58 @@ async def test_mid_read_429_stops_and_resumes_prefetch_with_fresh_deadline(
     assert len(preparations) == 2
     assert len(executions) == 1
     assert preparations[0]["deadline"] == 390
-    assert preparations[1]["deadline"] == (390 if failure_time == 120 else 541.5)
+    assert preparations[1]["deadline"] == (390 if failure_time == 120 else 421.5)
     assert result.timings_recovered_rate_limit_count == 1
     assert result.mutual_like_liked_count == 1
     assert result.cookie_refresh_ok
+
+
+@pytest.mark.asyncio
+async def test_midpoint_rate_limited_prefetch_gets_one_second_half_retry(slot_runtime, monkeypatch):
+    from litefupzl.actions.mutual_like import MutualLikePreparation, MutualLikeResult
+    from litefupzl.discourse.models import Topic
+    from litefupzl.oneshot import session
+
+    state = slot_runtime
+    state.config.mutual_like_users = ["alice"]
+    state.response_batches = [(200,)]
+    topic = Topic(
+        id=42, title="redacted", slug="topic", url="https://linux.do/t/topic/42", unread_posts=1,
+        unseen=True, closed=False, archived=False, tags=[], category_id=1,
+    )
+    preparations = []
+    executions = []
+
+    async def prefetch(**kwargs):
+        preparations.append(kwargs)
+        if len(preparations) == 1:
+            return MutualLikePreparation(
+                enabled=True,
+                target_count=1,
+                quota_per_target=1,
+                warning_code="MUTUAL_LIKE_RATE_LIMITED",
+            )
+        assert kwargs["deadline"] > state.now.now
+        return MutualLikePreparation(enabled=True, target_count=1, quota_per_target=1)
+
+    async def execute(**kwargs):
+        executions.append(kwargs)
+        return MutualLikeResult(enabled=True, target_count=1, quota_per_target=1, liked_count=1)
+
+    async def read(_page, **_kwargs):
+        state.now.now = 401.0
+        return True, None
+
+    monkeypatch.setattr(session, "_build_topic_queue", AsyncMock(side_effect=[[topic], []]))
+    monkeypatch.setattr(session, "_prefetch_mutual_like_candidates", prefetch)
+    monkeypatch.setattr(session, "_execute_prefetched_mutual_likes", execute)
+    monkeypatch.setattr(session, "_read_topic_to_bottom", read)
+    recorder = _Recorder()
+    result = await asyncio.wait_for(session.run_slot_session(state.slot, state.config, recorder), timeout=2)
+
+    assert len(preparations) == 2
+    assert len(executions) == 1
+    assert result.mutual_like_liked_count == 1
 
 
 @pytest.mark.asyncio
